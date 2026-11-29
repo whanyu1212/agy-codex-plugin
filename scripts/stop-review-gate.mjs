@@ -17,6 +17,8 @@ const SUMMARY_LIMIT = 1_000;
 const MAX_UNTRACKED_HASH_BYTES = 64 * 1024;
 const STATE_FILENAME = "codex-stop-gate-state.json";
 
+const DIRTY_SUBMODULE_PATTERN = /^[+-]Subproject commit [0-9a-f]+-dirty$/m;
+
 function resolveTimeoutMs() {
   const raw = process.env.CODEX_STOP_GATE_TIMEOUT_MS;
   if (!raw) {
@@ -97,20 +99,22 @@ async function computeGitState(cwd, signal) {
       return { status: "clean_tree", repoRoot, gitDir, files: [] };
     }
 
-    let fingerprintTruncated = statusRes.stdout.endsWith(`\n${truncationMarker}`);
+    let fingerprintUncacheable = statusRes.stdout.endsWith(`\n${truncationMarker}`);
     const hash = createHash("sha256");
     hash.update(`head\0${headSha}\0status\0`);
     hash.update(statusRes.stdout);
 
     if (parsed.staged.length > 0) {
       const stagedDiff = await runGit(["--no-optional-locks", "-c", "diff.relative=false", "diff", "--cached", "--no-ext-diff"], rootOptions);
-      fingerprintTruncated ||= stagedDiff.stdout.endsWith(`\n${truncationMarker}`);
+      fingerprintUncacheable ||= stagedDiff.stdout.endsWith(`\n${truncationMarker}`)
+        || DIRTY_SUBMODULE_PATTERN.test(stagedDiff.stdout);
       hash.update("\0staged\0");
       hash.update(stagedDiff.stdout);
     }
     if (parsed.unstaged.length > 0) {
       const unstagedDiff = await runGit(["--no-optional-locks", "-c", "diff.relative=false", "diff", "--no-ext-diff"], rootOptions);
-      fingerprintTruncated ||= unstagedDiff.stdout.endsWith(`\n${truncationMarker}`);
+      fingerprintUncacheable ||= unstagedDiff.stdout.endsWith(`\n${truncationMarker}`)
+        || DIRTY_SUBMODULE_PATTERN.test(unstagedDiff.stdout);
       hash.update("\0unstaged\0");
       hash.update(unstagedDiff.stdout);
     }
@@ -119,26 +123,49 @@ async function computeGitState(cwd, signal) {
       hash.update("\0untracked\0");
       for (const relPath of [...parsed.untracked].sort()) {
         const fullPath = path.resolve(canonicalRoot, relPath);
+        if (!isWithinDirectory(fullPath, canonicalRoot)) {
+          fingerprintUncacheable = true;
+          continue;
+        }
+        let entryStat;
+        try {
+          entryStat = await withAbort(gitSignal, () => fs.promises.lstat(fullPath));
+        } catch {
+          gitSignal.throwIfAborted();
+          fingerprintUncacheable = true;
+          continue;
+        }
+        if (entryStat.isSymbolicLink()) {
+          try {
+            const linkTarget = await withAbort(gitSignal, () => fs.promises.readlink(fullPath));
+            hash.update(`symlink\0${relPath}\0${linkTarget}\0`);
+          } catch {
+            gitSignal.throwIfAborted();
+            fingerprintUncacheable = true;
+          }
+          continue;
+        }
+        if (!entryStat.isFile()) {
+          fingerprintUncacheable = true;
+          continue;
+        }
         let canonicalFile;
-        let stat;
         try {
           canonicalFile = await withAbort(gitSignal, () => fs.promises.realpath(fullPath));
           if (!isWithinDirectory(canonicalFile, canonicalRoot)) {
+            fingerprintUncacheable = true;
             continue;
           }
-          stat = await withAbort(gitSignal, () => fs.promises.stat(canonicalFile));
         } catch {
           gitSignal.throwIfAborted();
+          fingerprintUncacheable = true;
           continue;
         }
-        if (!stat.isFile()) {
-          continue;
-        }
-        hash.update(`${relPath}\0${stat.size}\0${Math.trunc(stat.mtimeMs)}\0`);
+        hash.update(`file\0${relPath}\0${entryStat.size}\0${Math.trunc(entryStat.mtimeMs)}\0`);
         try {
           const handle = await withAbort(gitSignal, () => fs.promises.open(canonicalFile, "r"));
           try {
-            const readLimit = Math.min(stat.size, MAX_UNTRACKED_HASH_BYTES);
+            const readLimit = Math.min(entryStat.size, MAX_UNTRACKED_HASH_BYTES);
             const buf = Buffer.alloc(readLimit);
             const { bytesRead } = await withAbort(gitSignal, () => handle.read(buf, 0, readLimit, 0));
             hash.update(buf.subarray(0, bytesRead));
@@ -147,6 +174,7 @@ async function computeGitState(cwd, signal) {
           }
         } catch {
           gitSignal.throwIfAborted();
+          fingerprintUncacheable = true;
         }
       }
     }
@@ -156,7 +184,7 @@ async function computeGitState(cwd, signal) {
       repoRoot,
       gitDir,
       files: parsed.files,
-      fingerprint: fingerprintTruncated ? null : hash.digest("hex")
+      fingerprint: fingerprintUncacheable ? null : hash.digest("hex")
     };
   } catch (error) {
     if (timeout.aborted && !signal.aborted) {

@@ -420,6 +420,50 @@ test("formats multi-finding verdicts, respects budget env overrides, and invalid
   assert.equal(third.out.decision, "continue");
 });
 
+test("hashes untracked symlink targets and disables caching for dirty submodules", (t) => {
+  const repoDir = makeGitRepo({ dirty: false });
+  const linkPath = path.join(repoDir, "dangling-link");
+  const binDir = makeFakeCodexBin(agentMessage(JSON.stringify({ block: false, summary: "", findings: [] })));
+  const runExplainJson = (cwd) => {
+    const res = spawnSync(process.execPath, [HOOK_SCRIPT, "--explain", "--cwd", cwd, "--json"], {
+      encoding: "utf8",
+      timeout: 10_000,
+      env: hookEnv(binDir)
+    });
+    assert.ifError(res.error);
+    assert.equal(res.status, 0, res.stderr);
+    return JSON.parse(res.stdout);
+  };
+
+  try {
+    fs.symlinkSync("/nonexistent/target-a", linkPath);
+  } catch (error) {
+    if (isWindows && ["EPERM", "EACCES"].includes(error.code)) {
+      t.skip("Creating symlinks requires permission on Windows");
+      return;
+    }
+    throw error;
+  }
+  const fpA = runExplainJson(repoDir).fingerprint;
+  assert.ok(fpA);
+  fs.unlinkSync(linkPath);
+  fs.symlinkSync("/nonexistent/target-b", linkPath);
+  const fpB = runExplainJson(repoDir).fingerprint;
+  assert.ok(fpB);
+  assert.notEqual(fpA, fpB);
+
+  // Dirty submodule must disable fingerprint caching so subsequent submodule edits are not skipped.
+  const subRepo = makeGitRepo({ dirty: false });
+  const superRepo = makeGitRepo({ dirty: false });
+  git(superRepo, "-c", "protocol.file.allow=always", "submodule", "add", "-q", subRepo, "sub");
+  git(superRepo, "-c", "user.name=Test User", "-c", "user.email=test@example.com", "-c", "commit.gpgsign=false",
+    "commit", "-qm", "add submodule");
+  fs.writeFileSync(path.join(superRepo, "sub", "app.js"), "export const x = 99;\n");
+  const subExplain = runExplainJson(superRepo);
+  assert.equal(subExplain.eligible, true);
+  assert.equal(subExplain.fingerprint, null);
+});
+
 test("terminates Codex when interrupted", {
   skip: isWindows && "POSIX signal handlers only"
 }, async () => {
