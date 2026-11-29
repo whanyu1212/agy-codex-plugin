@@ -112,8 +112,12 @@ test("packages the opt-in hook", () => {
   assertPackagedFile("./scripts/stop-review-gate.mjs");
 });
 
-test("validates delegate frontmatter", () => {
-  readFrontmatter("agents/codex-delegate.md");
+test("does not package custom plugin agents", () => {
+  assert.equal(
+    fs.existsSync(new URL("agents/", root)),
+    false,
+    "plugin must not ship custom agents (billed at 4x quota in agy 1.5.17+)",
+  );
 });
 
 const skills = fs.readdirSync(new URL("skills/", root), { withFileTypes: true });

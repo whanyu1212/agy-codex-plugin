@@ -55,11 +55,7 @@ Common options & notes:
 - `worktree` requires `sandbox: "workspace-write"` and cannot be combined with `ephemeral` on `codex_exec`.
 - Set `params._meta.progressToken` on `codex_exec` or `codex_resume` calls to receive session and throttled item updates via `notifications/progress`.
 
-**When to use MCP tools vs. slash commands:** Use MCP tools for structured, token-efficient, session-tracked invocations across Antigravity CLI, App, and IDE; use `/codex-*` skills or `codex-delegate` when you want explicit slash workflows or background wakeup on long-running tasks.
-
-## Background Subagent (`codex-delegate`)
-
-[`agents/codex-delegate.md`](agents/codex-delegate.md) registers a `flash` background subagent so Antigravity can offload second opinions, code reviews, or `codex exec` runs without blocking your main conversation.
+**When to use MCP tools vs. slash commands:** Use MCP tools for structured, token-efficient, session-tracked invocations across Antigravity CLI, App, and IDE; use `/codex-*` skills when you want explicit slash workflows or background wakeup on long-running tasks via `run_command`.
 
 ## Optional Stop Review Gate
 
