@@ -2202,6 +2202,48 @@ test("parses porcelain-z, fenced/prose review outputs, and escapes/closes diff f
   assert.match(buildReviewPrompt({ mode: "standard", scope: { fileCount: 1, files: ["a.js"], diffTruncated: false }, scopeLabel: "uncommitted", diffText: "", diffCommands: [] }), /## Output Format/);
 });
 
+test("ignores diff.relative=true from subdirectory and matches first-parent merge scope", async (t) => {
+  const f = fixture(t);
+  initGit(f);
+  git(f, "config", "diff.relative", "true");
+  const subDir = path.join(f.cwd, "packages", "sub");
+  fs.mkdirSync(subDir, { recursive: true });
+  commitFile(f, "packages/sub/keep.txt", "keep\n", "Add subdir");
+
+  git(f, "checkout", "-qb", "feature");
+  commitFile(f, "other/outside.js", "export const outside = 1;\n", "Change outside subdir");
+
+  const baseFromSub = await invoke(f, "codex_review", { cwd: subDir, target: "base", base: "main" });
+  assert.equal(baseFromSub.isError, false);
+  assert.equal(baseFromSub.structuredContent.status, "completed");
+  assert.deepEqual(baseFromSub.structuredContent.scope.files, ["other/outside.js"]);
+
+  // Create a divergent branch on main, then test both a regular merge and an -s ours merge.
+  git(f, "checkout", "-q", "main");
+  commitFile(f, "main-only.js", "export const mainOnly = 1;\n", "Main-side change");
+  git(f, "-c", "user.name=MCP test", "-c", "user.email=mcp@example.invalid", "-c", "commit.gpgsign=false",
+    "merge", "-q", "--no-ff", "-m", "Merge feature", "feature");
+  const mergeSha = git(f, "rev-parse", "HEAD");
+  const mergeRes = await invoke(f, "codex_review", { cwd: subDir, target: "commit", commit: mergeSha });
+  assert.equal(mergeRes.isError, false);
+  assert.equal(mergeRes.structuredContent.status, "completed");
+  assert.deepEqual(mergeRes.structuredContent.scope.files, ["other/outside.js"]);
+  assert.doesNotMatch(mergeRes.invocations[0].input, /main-only\.js/);
+
+  // An -s ours merge introduces no first-parent diff and must return empty without spawning Codex.
+  git(f, "checkout", "-qb", "side");
+  commitFile(f, "side-only.js", "export const side = 1;\n", "Side-only change");
+  git(f, "checkout", "-q", "main");
+  git(f, "-c", "user.name=MCP test", "-c", "user.email=mcp@example.invalid", "-c", "commit.gpgsign=false",
+    "merge", "-q", "-s", "ours", "-m", "Ours merge", "side");
+  const oursSha = git(f, "rev-parse", "HEAD");
+  const oursRes = await invoke(f, "codex_review", { cwd: f.cwd, target: "commit", commit: oursSha });
+  assert.equal(oursRes.isError, false);
+  assert.equal(oursRes.structuredContent.status, "empty");
+  assert.deepEqual(oursRes.structuredContent.scope.files, []);
+  assert.equal(oursRes.invocations.length, mergeRes.invocations.length);
+});
+
 test("reports start and phase progress for codex_review, codex_doctor, and item.started", async (t) => {
   const f = fixture(t, { mode: "item-started" });
   initGit(f);

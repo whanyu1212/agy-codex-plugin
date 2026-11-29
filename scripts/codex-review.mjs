@@ -176,7 +176,7 @@ export async function resolveReviewScope({ cwd, target = "uncommitted", base, co
   if (target === "uncommitted") {
     const { stdout: statusOut } = await runGit(
       ["--no-optional-locks", "-c", "core.fsmonitor=false", "status", "--porcelain=v1", "-z", "--untracked-files=all"],
-      { cwd, signal }
+      { cwd: repoRoot, signal }
     );
     const parsed = parsePorcelainZ(statusOut);
     const scope = {
@@ -201,7 +201,10 @@ export async function resolveReviewScope({ cwd, target = "uncommitted", base, co
     let remainingBytes = maxInlineDiffBytes;
     let anyTruncated = false;
     if (parsed.staged.length > 0) {
-      const { stdout } = await runGit(["--no-optional-locks", "diff", "--cached", "--no-ext-diff"], { cwd, signal });
+      const { stdout } = await runGit(
+        ["--no-optional-locks", "-c", "diff.relative=false", "diff", "--cached", "--no-ext-diff"],
+        { cwd: repoRoot, signal }
+      );
       const raw = stdout.trimEnd();
       if (raw) {
         const capped = truncateUtf8(raw, remainingBytes);
@@ -212,7 +215,10 @@ export async function resolveReviewScope({ cwd, target = "uncommitted", base, co
       }
     }
     if (parsed.unstaged.length > 0) {
-      const { stdout } = await runGit(["--no-optional-locks", "diff", "--no-ext-diff"], { cwd, signal });
+      const { stdout } = await runGit(
+        ["--no-optional-locks", "-c", "diff.relative=false", "diff", "--no-ext-diff"],
+        { cwd: repoRoot, signal }
+      );
       const raw = stdout.trimEnd();
       if (raw) {
         const capped = truncateUtf8(raw, remainingBytes);
@@ -236,7 +242,7 @@ export async function resolveReviewScope({ cwd, target = "uncommitted", base, co
 
   let resolvedSha;
   try {
-    const { stdout } = await runGit(["--no-optional-locks", "rev-parse", "--verify", "--end-of-options", `${ref}^{commit}`], { cwd, signal });
+    const { stdout } = await runGit(["--no-optional-locks", "rev-parse", "--verify", "--end-of-options", `${ref}^{commit}`], { cwd: repoRoot, signal });
     resolvedSha = stdout.trim();
   } catch (error) {
     signal.throwIfAborted();
@@ -246,7 +252,7 @@ export async function resolveReviewScope({ cwd, target = "uncommitted", base, co
   if (target === "base") {
     let headSha;
     try {
-      const { stdout } = await runGit(["--no-optional-locks", "rev-parse", "--verify", "HEAD^{commit}"], { cwd, signal });
+      const { stdout } = await runGit(["--no-optional-locks", "rev-parse", "--verify", "HEAD^{commit}"], { cwd: repoRoot, signal });
       headSha = stdout.trim();
     } catch (error) {
       signal.throwIfAborted();
@@ -254,8 +260,8 @@ export async function resolveReviewScope({ cwd, target = "uncommitted", base, co
     }
     const range = `${resolvedSha}...${headSha}`;
     const { stdout: namesOut } = await runGit(
-      ["--no-optional-locks", "diff", "--name-only", "-z", "--no-ext-diff", range],
-      { cwd, signal }
+      ["--no-optional-locks", "-c", "diff.relative=false", "diff", "--name-only", "-z", "--no-ext-diff", range],
+      { cwd: repoRoot, signal }
     );
     const files = [...new Set(namesOut.split("\0").filter(Boolean))];
     const scope = {
@@ -273,19 +279,31 @@ export async function resolveReviewScope({ cwd, target = "uncommitted", base, co
       return { empty: true, scope, scopeLabel, diffText: "", diffCommands: [] };
     }
     const { stdout: rawDiff } = await runGit(
-      ["--no-optional-locks", "diff", "--no-ext-diff", range],
-      { cwd, signal }
+      ["--no-optional-locks", "-c", "diff.relative=false", "diff", "--no-ext-diff", range],
+      { cwd: repoRoot, signal }
     );
     const capped = truncateUtf8(rawDiff.trimEnd(), maxInlineDiffBytes);
     scope.diffTruncated = capped.truncated;
     return { empty: false, scope, scopeLabel, diffText: fencedBlock(capped.text, "diff"), diffCommands: [`git diff ${range}`] };
   }
 
-  // target === "commit"
-  const { stdout: namesOut } = await runGit(
-    ["--no-optional-locks", "diff-tree", "--no-commit-id", "--name-only", "-r", "-z", "--root", "-m", "--first-parent", resolvedSha],
-    { cwd, signal }
-  );
+  // target === "commit": compare explicitly against first parent (or root tree) so enumeration and patch match for merges.
+  let firstParentSha = null;
+  try {
+    const { stdout } = await runGit(["--no-optional-locks", "rev-parse", "--verify", `${resolvedSha}^1`], { cwd: repoRoot, signal });
+    firstParentSha = stdout.trim() || null;
+  } catch {
+    signal.throwIfAborted();
+  }
+  const { stdout: namesOut } = firstParentSha
+    ? await runGit(
+        ["--no-optional-locks", "-c", "diff.relative=false", "diff", "--name-only", "-z", "--no-ext-diff", firstParentSha, resolvedSha],
+        { cwd: repoRoot, signal }
+      )
+    : await runGit(
+        ["--no-optional-locks", "-c", "diff.relative=false", "diff-tree", "--no-commit-id", "--name-only", "-r", "-z", "--root", resolvedSha],
+        { cwd: repoRoot, signal }
+      );
   const files = [...new Set(namesOut.split("\0").filter(Boolean))];
   const scope = {
     target: "commit",
@@ -301,13 +319,19 @@ export async function resolveReviewScope({ cwd, target = "uncommitted", base, co
   if (files.length === 0) {
     return { empty: true, scope, scopeLabel, diffText: "", diffCommands: [] };
   }
-  const { stdout: rawDiff } = await runGit(
-    ["--no-optional-locks", "show", "--format=", "--patch", "--first-parent", "--no-ext-diff", resolvedSha],
-    { cwd, signal }
-  );
+  const { stdout: rawDiff } = firstParentSha
+    ? await runGit(
+        ["--no-optional-locks", "-c", "diff.relative=false", "diff", "--no-ext-diff", firstParentSha, resolvedSha],
+        { cwd: repoRoot, signal }
+      )
+    : await runGit(
+        ["--no-optional-locks", "-c", "diff.relative=false", "show", "--format=", "--patch", "--no-ext-diff", resolvedSha],
+        { cwd: repoRoot, signal }
+      );
   const capped = truncateUtf8(rawDiff.trimEnd(), maxInlineDiffBytes);
   scope.diffTruncated = capped.truncated;
-  return { empty: false, scope, scopeLabel, diffText: fencedBlock(capped.text, "diff"), diffCommands: [`git show --patch --first-parent ${resolvedSha}`] };
+  const diffCommand = firstParentSha ? `git diff ${firstParentSha} ${resolvedSha}` : `git show --patch ${resolvedSha}`;
+  return { empty: false, scope, scopeLabel, diffText: fencedBlock(capped.text, "diff"), diffCommands: [diffCommand] };
 }
 
 const standardRubric = [
