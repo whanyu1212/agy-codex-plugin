@@ -27,7 +27,7 @@ const invocation = {
   input,
   ...(process.env.FAKE_CODEX_LOG_HOME ? { codexHome: process.env.CODEX_HOME } : {})
 };
-const holding = ["hold", "group-hold", "trap-term", "cancel-progress"].includes(mode)
+const holding = ["hold", "group-hold", "trap-term", "cancel-progress", "timeout-after-session", "timeout-unterminated-session", "timeout-bogus-worktree"].includes(mode)
   && argv[0] === "exec" && !argv.includes("review");
 if (holding) {
   process.on("SIGTERM", () => {
@@ -51,12 +51,41 @@ function start() {
   recordInvocation();
   switch (argv.includes("review") ? "review" : argv[0]) {
     case "review":
-      console.log("Review complete.");
+      if (mode !== "empty-review") {
+        console.log("Review complete.");
+      }
       break;
     case "exec":
       if (holding) {
         if (mode === "cancel-progress") emit({ type: "thread.started", thread_id: "thread-123" });
+        if (mode === "timeout-after-session") emit({ type: "thread.started", thread_id: "thread-timeout-1" });
+        if (mode === "timeout-unterminated-session") {
+          process.stdout.write(JSON.stringify({ type: "thread.started", thread_id: "thread-unterminated" }));
+        }
+        if (mode === "timeout-bogus-worktree") {
+          emit({ type: "thread.started", thread_id: "thread-timeout-wt", worktree_path: path.join(path.dirname(log), "missing-wt") });
+        }
         setInterval(() => {}, 60_000);
+        break;
+      }
+      if (mode === "fail-after-session") {
+        emit({ type: "thread.started", thread_id: "thread-crash-1" });
+        console.error("fatal: simulated crash");
+        process.exit(2);
+      }
+      if (mode === "whitespace-final") {
+        emit({ type: "thread.started", thread_id: "thread-ws-1" });
+        emit({ type: "item.completed", item: { type: "agent_message", text: "   \n\t  " } });
+        break;
+      }
+      if (mode === "events-no-session") {
+        emit({ type: "turn.completed" });
+        break;
+      }
+      if (mode === "item-started") {
+        emit({ type: "thread.started", thread_id: "thread-123" });
+        emit({ type: "item.started", item: { type: "command_execution" } });
+        setTimeout(() => emit({ type: "item.completed", item: { type: "agent_message", text: "Done." } }), 1_100);
         break;
       }
       if (mode === "spaced-progress") {
@@ -385,7 +414,7 @@ async function invoke(f, name, args) {
   const [{ type, text }] = result.content;
   assert.equal(type, "text");
   assert.equal(typeof text, "string");
-  return { text, isError: result.isError, invocations };
+  return { text, structuredContent: result.structuredContent, isError: result.isError, invocations };
 }
 
 test("initializes and lists typed tools", async (t) => {
@@ -504,8 +533,19 @@ for (const [label, options] of [
       rpc(2, "tools/call", { name: "codex_review", arguments: { cwd: f.cwd, ...options, prompt } })
     );
     assert.deepEqual(replies.map(({ id }) => id).sort(), [1, 2]);
-    for (const { result } of replies) {
-      assert.deepEqual(result, { content: [{ type: "text", text: "Review complete." }], isError: false });
+    for (const { id, result } of replies) {
+      assert.deepEqual(result, {
+        content: [{ type: "text", text: "Review complete." }],
+        structuredContent: {
+          status: "completed",
+          target: options.target ?? "uncommitted",
+          ref: options.base ?? options.commit ?? null,
+          commitSha: sha,
+          focused: id === 2,
+          output: "Review complete."
+        },
+        isError: false
+      });
     }
     assert.deepEqual(invocations.sort((left, right) => left.input.length - right.input.length), [
       { argv: ["exec", "-s", "read-only", "review", ...targetArgs], cwd: f.cwd, input: "" },
@@ -570,6 +610,7 @@ test("ignores relative PATH entries", async (t) => {
 
 const sessionUuid = "11111111-1111-4111-8111-111111111111";
 const execResult = {
+  status: "completed",
   sessionId: "thread-123",
   finalMessage: "Done.\nAll set.",
   resumable: true,
@@ -577,13 +618,21 @@ const execResult = {
   worktreePath: null
 };
 
+function expectedSessionText({ sessionId, finalMessage, resumable, worktreePath }) {
+  const meta = [];
+  if (sessionId) meta.push(`sessionId: ${sessionId} (${resumable ? "resumable" : "non-resumable"})`);
+  if (worktreePath) meta.push(`worktreePath: ${worktreePath}`);
+  return [finalMessage, meta.join("\n")].filter(Boolean).join("\n\n");
+}
+
 function progressMessage(progressToken, progress, message) {
   return { jsonrpc: "2.0", method: "notifications/progress", params: { progressToken, progress, message } };
 }
 
-for (const [name, mode, token, sessionId, itemType, finalMessage] of [
-  ["codex_exec", "", 0, "thread-123", "agent_message", execResult.finalMessage],
-  ["codex_resume", "spaced-progress", "resume-progress", "session-456", "command_execution", "Done."]
+for (const [name, mode, token, sessionId, startMessage, firstItemMessage, finalMessage] of [
+  ["codex_exec", "", 0, "thread-123", "Starting Codex exec (read-only)", "Codex produced a response", execResult.finalMessage],
+  ["codex_resume", "spaced-progress", "resume-progress", "session-456",
+    "Starting Codex resume (read-only, session session-456)", "Codex finished running a command", "Done."]
 ]) {
   test(`reports ordered ${name} progress`, async (t) => {
     const f = fixture(t, { mode });
@@ -594,17 +643,17 @@ for (const [name, mode, token, sessionId, itemType, finalMessage] of [
       _meta: { progressToken: token }
     }));
     const expected = [
-      progressMessage(token, 1, `Codex session started: ${sessionId}`),
-      progressMessage(token, 2, `Codex completed step (${itemType})`)
+      progressMessage(token, 1, startMessage),
+      progressMessage(token, 2, `Codex session started: ${sessionId}`),
+      progressMessage(token, 3, firstItemMessage)
     ];
-    if (mode === "spaced-progress") expected.push(progressMessage(token, 3, "Codex completed step (agent_message)"));
+    if (mode === "spaced-progress") expected.push(progressMessage(token, 4, "Codex produced a response"));
+    const structuredContent = { status: "completed", sessionId, finalMessage, resumable: true, repoRoot: null, worktreePath: null };
     assert.deepEqual(replies, [...expected, {
       jsonrpc: "2.0", id: 1,
       result: {
-        content: [{
-          type: "text",
-          text: JSON.stringify({ sessionId, finalMessage, resumable: true, repoRoot: null, worktreePath: null })
-        }],
+        content: [{ type: "text", text: expectedSessionText(structuredContent) }],
+        structuredContent,
         isError: false
       }
     }]);
@@ -630,11 +679,16 @@ test("handles malformed progress metadata", async (t) => {
     name: "codex_exec", arguments: { cwd: f.cwd, prompt: "Report results." }, _meta: { progressToken: token }
   }));
   assert.deepEqual(replies, [
-    progressMessage(token, 1, "Codex session started: thread-123"),
-    progressMessage(token, 2, "Codex completed step (item.completed)"),
+    progressMessage(token, 1, "Starting Codex exec (read-only)"),
+    progressMessage(token, 2, "Codex session started: thread-123"),
+    progressMessage(token, 3, "Codex completed step (item.completed)"),
     {
       jsonrpc: "2.0", id: 1,
-      result: { content: [{ type: "text", text: JSON.stringify(execResult) }], isError: false }
+      result: {
+        content: [{ type: "text", text: expectedSessionText(execResult) }],
+        structuredContent: execResult,
+        isError: false
+      }
     }
   ]);
 });
@@ -669,39 +723,59 @@ for (const [label, options, flags, expectedResumable] of [
   test(`executes ${label}`, async (t) => {
     const f = fixture(t);
     const prompt = "Describe `$(echo literal)`\nInclude both lines.";
-    const { text, isError, invocations } = await invoke(f, "codex_exec", {
+    const { text, structuredContent, isError, invocations } = await invoke(f, "codex_exec", {
       cwd: path.basename(f.cwd), prompt, ...options
     });
     const [sandboxFlag, sandbox, ...optionalFlags] = flags;
+    const expected = { ...execResult, resumable: expectedResumable };
     assert.equal(isError, false);
-    assert.deepEqual(JSON.parse(text), { ...execResult, resumable: expectedResumable });
+    assert.deepEqual(structuredContent, expected);
+    assert.equal(text, expectedSessionText(expected));
     assert.equal(invocations.length, 1);
     assert.deepEqual(invocations[0].argv, ["exec", "--json", sandboxFlag, sandbox, "-C", f.cwd, ...optionalFlags, "-"]);
     assert.equal(invocations[0].input, prompt);
   });
 }
 
-for (const [label, mode, expected] of [
+for (const [label, mode, expected, expectError = false] of [
   ["uses plain output fallback", "fallback", {
-    sessionId: null, finalMessage: "Plain output.", resumable: false, repoRoot: null, worktreePath: null
+    status: "completed", sessionId: null, finalMessage: "Plain output.", resumable: false, repoRoot: null, worktreePath: null
   }],
-  ["omits events from result", "events-only", {
-    sessionId: "session-456", finalMessage: null, resumable: true, repoRoot: null, worktreePath: null
-  }],
-  ["ignores mixed CLI notices", "events-and-text", {
-    sessionId: "session-456", finalMessage: null, resumable: true, repoRoot: null, worktreePath: null
-  }],
+  ["marks events-only output incomplete while preserving sessionId", "events-only", {
+    status: "incomplete",
+    sessionId: "session-456",
+    finalMessage: null,
+    resumable: true,
+    repoRoot: null,
+    worktreePath: null,
+    error: "Codex finished without a final agent message. Session session-456 can be resumed with codex_resume (CLI: resume --session session-456)."
+  }, true],
+  ["ignores mixed CLI notices and flags missing final message", "events-and-text", {
+    status: "incomplete",
+    sessionId: "session-456",
+    finalMessage: null,
+    resumable: true,
+    repoRoot: null,
+    worktreePath: null,
+    error: "Codex finished without a final agent message. Session session-456 can be resumed with codex_resume (CLI: resume --session session-456)."
+  }, true],
   ["parses after oversized event", "large-event", execResult],
   ["ignores nested event types", "large-mcp-call", execResult],
   ["marks oversized final message", "large-final", {
-    sessionId: "thread-123", finalMessage: "[output truncated]", resumable: true, repoRoot: null, worktreePath: null
+    status: "completed", sessionId: "thread-123", finalMessage: "[output truncated]", resumable: true, repoRoot: null, worktreePath: null
   }]
 ]) {
   test(label, async (t) => {
     const f = fixture(t, { mode });
-    const { text, isError } = await invoke(f, "codex_exec", { cwd: f.cwd, prompt: "Report results." });
-    assert.equal(isError, false);
-    assert.deepEqual(JSON.parse(text), expected);
+    const { text, structuredContent, isError } = await invoke(f, "codex_exec", { cwd: f.cwd, prompt: "Report results." });
+    assert.equal(isError, expectError);
+    assert.deepEqual(structuredContent, expected);
+    if (expectError) {
+      assert.match(text, /without a final agent message/);
+      assert.match(text, /sessionId: session-456 \(resumable\)/);
+    } else {
+      assert.equal(text, expectedSessionText(expected));
+    }
   });
 }
 
@@ -720,9 +794,11 @@ for (const [label, extraArgs, setup, selection, expectedSessionId] of [
     const f = fixture(t);
     setup(f);
     const prompt = "Continue from the previous message.";
-    const { text, isError, invocations } = await invoke(f, "codex_resume", { cwd: f.cwd, prompt, ...extraArgs });
+    const { text, structuredContent, isError, invocations } = await invoke(f, "codex_resume", { cwd: f.cwd, prompt, ...extraArgs });
+    const expected = { ...execResult, sessionId: expectedSessionId };
     assert.equal(isError, false);
-    assert.deepEqual(JSON.parse(text), { ...execResult, sessionId: expectedSessionId });
+    assert.deepEqual(structuredContent, expected);
+    assert.equal(text, expectedSessionText(expected));
     assert.deepEqual(invocations, [
       {
         argv: ["exec", "-s", extraArgs.sandbox ?? "read-only", "resume", "--json", ...selection, "-"],
@@ -815,9 +891,9 @@ test("bounds both diagnostic streams", async (t) => {
 
 test("retains oversized plain output", async (t) => {
   const f = fixture(t, { mode: "large-plain" });
-  const { text, isError } = await invoke(f, "codex_exec", { cwd: f.cwd, prompt: "Report results." });
+  const { structuredContent, isError } = await invoke(f, "codex_exec", { cwd: f.cwd, prompt: "Report results." });
   assert.equal(isError, false);
-  const { sessionId, finalMessage, resumable, repoRoot, worktreePath } = JSON.parse(text);
+  const { sessionId, finalMessage, resumable, repoRoot, worktreePath } = structuredContent;
   assert.equal(sessionId, null);
   assert.equal(resumable, false);
   assert.equal(repoRoot, null);
@@ -828,11 +904,11 @@ test("retains oversized plain output", async (t) => {
 
 test("reports worktreePath from event on codex_exec", async (t) => {
   const f = fixture(t, { mode: "event-worktree" });
-  const { text, isError } = await invoke(f, "codex_exec", {
+  const { structuredContent, isError } = await invoke(f, "codex_exec", {
     cwd: f.cwd, prompt: "Work in worktree.", sandbox: "workspace-write", worktree: true
   });
   assert.equal(isError, false);
-  assert.deepEqual(JSON.parse(text), {
+  assert.deepEqual(structuredContent, {
     ...execResult,
     worktreePath: path.join(f.root, "event-wt")
   });
@@ -842,11 +918,11 @@ test("discovers unique created git worktree on codex_exec", async (t) => {
   const f = fixture(t, { mode: "git-worktree" });
   initGit(f);
   f.extraEnv = { FAKE_CODEX_REPO: f.cwd };
-  const { text, isError } = await invoke(f, "codex_exec", {
+  const { structuredContent, isError } = await invoke(f, "codex_exec", {
     cwd: f.cwd, prompt: "Work in worktree.", sandbox: "workspace-write", worktree: true
   });
   assert.equal(isError, false);
-  assert.deepEqual(JSON.parse(text), {
+  assert.deepEqual(structuredContent, {
     ...execResult,
     repoRoot: f.cwd,
     worktreePath: path.join(f.root, "wt-one")
@@ -857,11 +933,11 @@ test("returns null worktreePath when multiple worktrees are created without even
   const f = fixture(t, { mode: "ambiguous-worktree" });
   initGit(f);
   f.extraEnv = { FAKE_CODEX_REPO: f.cwd };
-  const { text, isError } = await invoke(f, "codex_exec", {
+  const { structuredContent, isError } = await invoke(f, "codex_exec", {
     cwd: f.cwd, prompt: "Work in worktree.", sandbox: "workspace-write", worktree: true
   });
   assert.equal(isError, false);
-  assert.deepEqual(JSON.parse(text), {
+  assert.deepEqual(structuredContent, {
     ...execResult,
     repoRoot: f.cwd,
     worktreePath: null
@@ -872,11 +948,11 @@ test("resolves owned worktree from codex-thread.json with concurrent worktrees",
   const f = fixture(t, { mode: "owned-concurrent-worktrees" });
   initGit(f);
   f.extraEnv = { FAKE_CODEX_REPO: f.cwd };
-  const { text, isError } = await invoke(f, "codex_exec", {
+  const { structuredContent, isError } = await invoke(f, "codex_exec", {
     cwd: f.cwd, prompt: "Work in worktree.", sandbox: "workspace-write", worktree: true
   });
   assert.equal(isError, false);
-  assert.deepEqual(JSON.parse(text), {
+  assert.deepEqual(structuredContent, {
     ...execResult,
     repoRoot: f.cwd,
     worktreePath: path.join(f.root, "wt-one")
@@ -888,11 +964,11 @@ test("reports containing git worktree on codex_resume", async (t) => {
   initGit(f);
   const wtDir = path.join(f.root, "existing-wt");
   git(f, "worktree", "add", "--detach", wtDir, "HEAD");
-  const { text, isError } = await invoke(f, "codex_resume", {
+  const { structuredContent, isError } = await invoke(f, "codex_resume", {
     cwd: wtDir, prompt: "Continue here.", sessionId: sessionUuid
   });
   assert.equal(isError, false);
-  assert.deepEqual(JSON.parse(text), {
+  assert.deepEqual(structuredContent, {
     ...execResult,
     sessionId: sessionUuid,
     repoRoot: f.cwd,
@@ -909,11 +985,11 @@ test("routes codex_resume to owned worktree when invoked from main repo", async 
     path.join(f.cwd, ".git", "worktrees", "owned-wt", "codex-thread.json"),
     JSON.stringify({ version: 1, ownerThreadId: sessionUuid })
   );
-  const { text, isError, invocations } = await invoke(f, "codex_resume", {
+  const { structuredContent, isError, invocations } = await invoke(f, "codex_resume", {
     cwd: f.cwd, prompt: "Continue in owned worktree.", sessionId: sessionUuid
   });
   assert.equal(isError, false);
-  assert.deepEqual(JSON.parse(text), {
+  assert.deepEqual(structuredContent, {
     ...execResult,
     sessionId: sessionUuid,
     repoRoot: f.cwd,
@@ -987,7 +1063,7 @@ test("scopes named resume to current thread name and cwd", async (t) => {
   ]);
   const resolved = await invoke(f, "codex_resume", { cwd: f.cwd, prompt: "Continue.", sessionId: "review" });
   assert.equal(resolved.isError, false);
-  assert.equal(JSON.parse(resolved.text).sessionId, localUuid);
+  assert.equal(resolved.structuredContent.sessionId, localUuid);
 });
 
 test("honors explicit owned worktree and rejects ambiguous multi-worktree resume", async (t) => {
@@ -1006,7 +1082,7 @@ test("honors explicit owned worktree and rejects ambiguous multi-worktree resume
   const explicit = await invoke(f, "codex_resume", { cwd: wtB, prompt: "Continue in B.", sessionId: sessionUuid });
   assert.equal(explicit.isError, false);
   assert.equal(explicit.invocations[0].cwd, wtB);
-  assert.equal(JSON.parse(explicit.text).worktreePath, wtB);
+  assert.equal(explicit.structuredContent.worktreePath, wtB);
 
   const ambiguous = await invoke(f, "codex_resume", { cwd: f.cwd, prompt: "Continue from main.", sessionId: sessionUuid });
   assert.equal(ambiguous.isError, true);
@@ -1085,13 +1161,13 @@ test("uses first session_meta for forks, supports zst and reverted rollouts, and
     ]);
     const resZst = await invoke(f, "codex_resume", { cwd: f.cwd, prompt: "Continue.", sessionId: "shared" });
     assert.equal(resZst.isError, false);
-    assert.equal(JSON.parse(resZst.text).sessionId, zstUuid);
+    assert.equal(resZst.structuredContent.sessionId, zstUuid);
 
     // Touch forkPath newer than zstPath and verify fork is still identified as forkUuid (not parentUuid).
     fs.utimesSync(forkPath, nowSec + 40, nowSec + 40);
     const resFork = await invoke(f, "codex_resume", { cwd: f.cwd, prompt: "Continue.", sessionId: "shared" });
     assert.equal(resFork.isError, false);
-    assert.equal(JSON.parse(resFork.text).sessionId, forkUuid);
+    assert.equal(resFork.structuredContent.sessionId, forkUuid);
   }
 
   // History-revert rollout filename: rollout-...-<thread-id>_<rollout-id>.jsonl
@@ -1101,7 +1177,7 @@ test("uses first session_meta for forks, supports zst and reverted rollouts, and
   writeSessionIndex(f, [{ id: revertedUuid, thread_name: "reverted" }]);
   const resReverted = await invoke(f, "codex_resume", { cwd: f.cwd, prompt: "Continue.", sessionId: "reverted" });
   assert.equal(resReverted.isError, false);
-  assert.equal(JSON.parse(resReverted.text).sessionId, revertedUuid);
+  assert.equal(resReverted.structuredContent.sessionId, revertedUuid);
 });
 
 test("resolves thread names authoritatively from state sqlite, titles, rollout fallback, and sqlite_home", async (t) => {
@@ -1176,7 +1252,7 @@ test("resolves thread names authoritatively from state sqlite, titles, rollout f
 
   const ok = await invoke(f, "codex_resume", { cwd: f.cwd, prompt: "Continue.", sessionId: "sqlite-only" });
   assert.equal(ok.isError, false);
-  assert.equal(JSON.parse(ok.text).sessionId, dbOnlyUuid);
+  assert.equal(ok.structuredContent.sessionId, dbOnlyUuid);
 
   const stale = await invoke(f, "codex_resume", { cwd: f.cwd, prompt: "Continue.", sessionId: "stale-name" });
   assert.equal(stale.isError, true);
@@ -1184,12 +1260,12 @@ test("resolves thread names authoritatively from state sqlite, titles, rollout f
 
   const byTitle = await invoke(f, "codex_resume", { cwd: f.cwd, prompt: "Continue.", sessionId: "Generated Thread Title" });
   assert.equal(byTitle.isError, false);
-  assert.equal(JSON.parse(byTitle.text).sessionId, titleUuid);
+  assert.equal(byTitle.structuredContent.sessionId, titleUuid);
 
   // Moved session has SQLite cwd = f.cwd, rollout turn_context cwd = movedCheckout; staleDbUuid (missing rollout) is skipped.
   const lastMoved = await invoke(f, "codex_resume", { cwd: movedCheckout, prompt: "Continue.", last: true });
   assert.equal(lastMoved.isError, false);
-  assert.equal(JSON.parse(lastMoved.text).sessionId, movedUuid);
+  assert.equal(lastMoved.structuredContent.sessionId, movedUuid);
 
   // Unindexed rollout in a clean directory still discovered via rollout fallback when SQLite has no match.
   const unindexedDir = path.join(f.root, "unindexed-dir");
@@ -1197,7 +1273,7 @@ test("resolves thread names authoritatively from state sqlite, titles, rollout f
   writeSessionRollout(f, unindexedUuid, unindexedDir);
   const unindexed = await invoke(f, "codex_resume", { cwd: unindexedDir, prompt: "Continue.", last: true });
   assert.equal(unindexed.isError, false);
-  assert.equal(JSON.parse(unindexed.text).sessionId, unindexedUuid);
+  assert.equal(unindexed.structuredContent.sessionId, unindexedUuid);
 });
 
 test("respects project trust for model_provider, filters creator_user_id, rejects foreign worktree fallback, and accepts compact UUIDs", async (t) => {
@@ -1208,7 +1284,7 @@ test("respects project trust for model_provider, filters creator_user_id, reject
     cwd: f.cwd, prompt: "Work in worktree.", sandbox: "workspace-write", worktree: true
   });
   assert.equal(foreignRes.isError, false);
-  assert.equal(JSON.parse(foreignRes.text).worktreePath, null);
+  assert.equal(foreignRes.structuredContent.worktreePath, null);
 
   f.mode = "";
   const localUuid = "56565656-5656-4565-8565-565656565656";
@@ -1233,7 +1309,7 @@ test("respects project trust for model_provider, filters creator_user_id, reject
   );
   const localRes = await invoke(f, "codex_resume", { cwd: f.cwd, prompt: "Continue.", last: true });
   assert.equal(localRes.isError, false);
-  assert.equal(JSON.parse(localRes.text).sessionId, localUuid);
+  assert.equal(localRes.structuredContent.sessionId, localUuid);
 
   // creator_user_id must match active user even when creator_account_id is shared.
   const otherUserUuid = "91919191-9191-4919-8919-919191919191";
@@ -1267,12 +1343,12 @@ test("respects project trust for model_provider, filters creator_user_id, reject
   fs.utimesSync(otherPath, nowSec + 30, nowSec + 30);
   const userRes = await invoke(f, "codex_resume", { cwd: userDir, prompt: "Continue.", last: true });
   assert.equal(userRes.isError, false);
-  assert.equal(JSON.parse(userRes.text).sessionId, myUserUuid);
+  assert.equal(userRes.structuredContent.sessionId, myUserUuid);
 
   const compact = sessionUuid.replace(/-/g, "");
   const compactRes = await invoke(f, "codex_resume", { cwd: f.cwd, prompt: "Continue.", sessionId: compact });
   assert.equal(compactRes.isError, false);
-  assert.equal(JSON.parse(compactRes.text).sessionId, sessionUuid);
+  assert.equal(compactRes.structuredContent.sessionId, sessionUuid);
 });
 
 test("refuses to resume in main checkout when owned managed worktree is missing or replaced", async (t) => {
@@ -1310,7 +1386,7 @@ test("refuses to resume in main checkout when owned managed worktree is missing 
     cwd: f.cwd, prompt: "Continue in moved checkout.", sessionId: normalMovedUuid
   });
   assert.equal(movedRes.isError, false);
-  assert.equal(JSON.parse(movedRes.text).sessionId, normalMovedUuid);
+  assert.equal(movedRes.structuredContent.sessionId, normalMovedUuid);
 });
 
 test("honors untrusted subdir override, excludes attached forks, and rejects multi-account last without auth.json", async (t) => {
@@ -1396,7 +1472,7 @@ test("honors linked worktree .codex/config.toml on last resume", async (t) => {
   );
   const res = await invoke(f, "codex_resume", { cwd: wtSub, prompt: "Continue.", last: true });
   assert.equal(res.isError, false);
-  assert.equal(JSON.parse(res.text).sessionId, wtLocalUuid);
+  assert.equal(res.structuredContent.sessionId, wtLocalUuid);
 });
 
 test("preserves subdirectory across exec --worktree, linked worktrees, and guards symlinks", async (t) => {
@@ -1416,7 +1492,7 @@ test("preserves subdirectory across exec --worktree, linked worktrees, and guard
   assert.equal(execRes.isError, false);
   const wtOneRoot = path.join(f.root, "wt-one");
   const expectedSubdir = path.join(wtOneRoot, pkgSubdir);
-  assert.equal(JSON.parse(execRes.text).worktreePath, expectedSubdir);
+  assert.equal(execRes.structuredContent.worktreePath, expectedSubdir);
 
   fs.writeFileSync(
     path.join(f.cwd, ".git", "worktrees", "wt-one", "codex-thread.json"),
@@ -1430,7 +1506,7 @@ test("preserves subdirectory across exec --worktree, linked worktrees, and guard
   });
   assert.equal(resumeRes.isError, false);
   assert.equal(resumeRes.invocations[1].cwd, expectedSubdir);
-  assert.equal(JSON.parse(resumeRes.text).worktreePath, expectedSubdir);
+  assert.equal(resumeRes.structuredContent.worktreePath, expectedSubdir);
 
   // Starting exec --worktree from a subdirectory of an existing linked worktree maps relative to that linked worktree.
   const outsideTarget = path.join(f.root, "outside-dir");
@@ -1441,7 +1517,7 @@ test("preserves subdirectory across exec --worktree, linked worktrees, and guard
     cwd: expectedSubdir, prompt: "New worktree from linked wt subdir.", sandbox: "workspace-write", worktree: true
   });
   assert.equal(siblingExec.isError, false);
-  assert.equal(JSON.parse(siblingExec.text).worktreePath, path.join(wtTwoRoot, pkgSubdir));
+  assert.equal(siblingExec.structuredContent.worktreePath, path.join(wtTwoRoot, pkgSubdir));
   f.mode = "";
 
   // Verify symlink escaping wtRoot falls back to wtRoot rather than leaking an external directory.
@@ -1466,7 +1542,7 @@ test("preserves subdirectory across exec --worktree, linked worktrees, and guard
       cwd: path.join(f.cwd, escapedSubdir), prompt: "Continue safely.", sessionId: sessionUuid
     });
     assert.equal(escapedResume.isError, false);
-    assert.equal(JSON.parse(escapedResume.text).worktreePath, wtThreeRoot);
+    assert.equal(escapedResume.structuredContent.worktreePath, wtThreeRoot);
   }
 });
 
@@ -1478,11 +1554,11 @@ test("passes resolved absolute CODEX_HOME to spawned Codex", async (t) => {
   writeSessionRollout(f, sessionUuid, f.cwd);
   f.codexHome = relHome;
   f.extraEnv = { FAKE_CODEX_LOG_HOME: "1" };
-  const { text, isError, invocations } = await invoke(f, "codex_resume", {
+  const { structuredContent, isError, invocations } = await invoke(f, "codex_resume", {
     cwd: f.cwd, prompt: "Continue.", last: true
   });
   assert.equal(isError, false);
-  assert.equal(JSON.parse(text).resumable, true);
+  assert.equal(structuredContent.resumable, true);
   assert.equal(invocations[0].codexHome, absHome);
 });
 
@@ -1499,9 +1575,9 @@ function forceKill(pid) {
 test("bounds inherited pipe draining", async (t) => {
   const f = fixture(t, { mode: "lingering-pipe" });
   try {
-    const { text, isError, invocations } = await invoke(f, "codex_exec", { cwd: f.cwd, prompt: "Report results." });
+    const { structuredContent, isError, invocations } = await invoke(f, "codex_exec", { cwd: f.cwd, prompt: "Report results." });
     assert.equal(isError, false);
-    assert.deepEqual(JSON.parse(text), execResult);
+    assert.deepEqual(structuredContent, execResult);
     assert.doesNotThrow(() => process.kill(invocations[0].descendantPid, 0));
   } finally {
     const line = fs.readFileSync(f.log, "utf8").trim();
@@ -1579,7 +1655,12 @@ test("suppresses progress after cancellation", { skip: isWindows && "POSIX signa
   const { server, signal, exited, output, replies, send, started } = runHeldCall(f, {}, { progressToken: token });
   let pid;
   try {
-    const [invocation] = await Promise.all([started, once(output, "line", { signal })]);
+    const waitForSessionProgress = (async () => {
+      while (!replies.some((entry) => entry?.params?.message === "Codex session started: thread-123")) {
+        await once(output, "line", { signal });
+      }
+    })();
+    const [invocation] = await Promise.all([started, waitForSessionProgress]);
     pid = invocation.pid;
     const stopped = waitForStatus(f, signal, "stopped");
     send(rpc(undefined, "notifications/cancelled", { requestId: 1 }));
@@ -1592,7 +1673,8 @@ test("suppresses progress after cancellation", { skip: isWindows && "POSIX signa
     server.stdin.end();
     assert.deepEqual(await exited, [0, null]);
     assert.deepEqual(replies, [
-      progressMessage(token, 1, "Codex session started: thread-123"),
+      progressMessage(token, 1, "Starting Codex exec (read-only)"),
+      progressMessage(token, 2, "Codex session started: thread-123"),
       { jsonrpc: "2.0", id: 2, result: {} }
     ]);
   } finally {
@@ -1705,7 +1787,19 @@ test("times out and terminates Codex", async (t) => {
     const reply = once(output, "line", { signal }).then(() => {
       assert.deepEqual(replies, [{
         jsonrpc: "2.0", id: 1,
-        result: { isError: true, content: [{ type: "text", text: `codex_exec timed out after ${timeoutMs} ms.` }] }
+        result: {
+          isError: true,
+          content: [{ type: "text", text: `codex_exec timed out after ${timeoutMs} ms.` }],
+          structuredContent: {
+            status: "timed_out",
+            sessionId: null,
+            finalMessage: null,
+            resumable: false,
+            repoRoot: null,
+            worktreePath: null,
+            error: `codex_exec timed out after ${timeoutMs} ms.`
+          }
+        }
       }]);
     });
     await Promise.all([started.then((invocation) => { pid = invocation.pid; }), reply]);
@@ -1716,6 +1810,163 @@ test("times out and terminates Codex", async (t) => {
     server.kill("SIGKILL");
     forceKill(pid);
   }
+});
+
+test("preserves captured sessionId on codex_exec timeout", async (t) => {
+  const f = fixture(t, { mode: "timeout-after-session" });
+  const timeoutMs = 1_500;
+  const { server, signal, exited, output, replies, started } = runHeldCall(f, { timeoutMs });
+  let pid;
+  try {
+    const reply = once(output, "line", { signal }).then(() => {
+      const error = `codex_exec timed out after ${timeoutMs} ms. Session thread-timeout-1 can be resumed with codex_resume (CLI: resume --session thread-timeout-1).`;
+      assert.deepEqual(replies, [{
+        jsonrpc: "2.0", id: 1,
+        result: {
+          isError: true,
+          content: [{ type: "text", text: `${error}\nsessionId: thread-timeout-1 (resumable)` }],
+          structuredContent: {
+            status: "timed_out",
+            sessionId: "thread-timeout-1",
+            finalMessage: null,
+            resumable: true,
+            repoRoot: null,
+            worktreePath: null,
+            error
+          }
+        }
+      }]);
+    });
+    await Promise.all([started.then((invocation) => { pid = invocation.pid; }), reply]);
+    await waitForProcessDeath(pid, signal);
+    server.stdin.end();
+    assert.deepEqual(await exited, [0, null]);
+  } finally {
+    server.kill("SIGKILL");
+    forceKill(pid);
+  }
+});
+
+test("preserves sessionId when codex_exec crashes after session start", async (t) => {
+  const f = fixture(t, { mode: "fail-after-session" });
+  const { text, structuredContent, isError } = await invoke(f, "codex_exec", { cwd: f.cwd, prompt: "Run task." });
+  assert.equal(isError, true);
+  assert.equal(structuredContent.status, "error");
+  assert.equal(structuredContent.sessionId, "thread-crash-1");
+  assert.equal(structuredContent.resumable, true);
+  assert.match(structuredContent.error, /simulated crash/);
+  assert.match(structuredContent.error, /thread-crash-1/);
+  assert.match(text, /sessionId: thread-crash-1 \(resumable\)/);
+});
+
+test("recovers unterminated session event and drops invalid worktreePath on timeout", async (t) => {
+  const f1 = fixture(t, { mode: "timeout-unterminated-session" });
+  const r1 = await invoke(f1, "codex_exec", { cwd: f1.cwd, prompt: "Wait.", timeoutMs: 1_000 });
+  assert.equal(r1.isError, true);
+  assert.equal(r1.structuredContent.status, "timed_out");
+  assert.equal(r1.structuredContent.sessionId, "thread-unterminated");
+  assert.equal(r1.structuredContent.resumable, true);
+
+  const f2 = fixture(t, { mode: "timeout-bogus-worktree" });
+  const r2 = await invoke(f2, "codex_exec", {
+    cwd: f2.cwd, prompt: "Wait.", sandbox: "workspace-write", worktree: true, timeoutMs: 1_000
+  });
+  assert.equal(r2.isError, true);
+  assert.equal(r2.structuredContent.status, "timed_out");
+  assert.equal(r2.structuredContent.sessionId, "thread-timeout-wt");
+  assert.equal(r2.structuredContent.worktreePath, null);
+});
+
+test("preserves sessionId on codex_resume timeout, crash, and incomplete output", async (t) => {
+  const fTimeout = fixture(t, { mode: "hold" });
+  initGit(fTimeout);
+  const wtDir = path.join(fTimeout.root, "resume-wt");
+  git(fTimeout, "worktree", "add", "--detach", wtDir, "HEAD");
+  const rTimeout = await invoke(fTimeout, "codex_resume", {
+    cwd: wtDir, prompt: "Continue.", sessionId: sessionUuid, timeoutMs: 1_000
+  });
+  assert.equal(rTimeout.isError, true);
+  assert.equal(rTimeout.structuredContent.status, "timed_out");
+  assert.equal(rTimeout.structuredContent.sessionId, sessionUuid);
+  assert.equal(rTimeout.structuredContent.worktreePath, wtDir);
+  assert.equal(rTimeout.structuredContent.resumable, true);
+
+  const fCrash = fixture(t, { mode: "fail-after-session" });
+  const rCrash = await invoke(fCrash, "codex_resume", {
+    cwd: fCrash.cwd, prompt: "Continue.", sessionId: sessionUuid
+  });
+  assert.equal(rCrash.isError, true);
+  assert.equal(rCrash.structuredContent.status, "error");
+  assert.equal(rCrash.structuredContent.sessionId, "thread-crash-1");
+  assert.equal(rCrash.structuredContent.resumable, true);
+
+  const fIncomplete = fixture(t, { mode: "events-no-session" });
+  const rIncomplete = await invoke(fIncomplete, "codex_resume", {
+    cwd: fIncomplete.cwd, prompt: "Continue.", sessionId: sessionUuid
+  });
+  assert.equal(rIncomplete.isError, true);
+  assert.equal(rIncomplete.structuredContent.status, "incomplete");
+  assert.equal(rIncomplete.structuredContent.sessionId, sessionUuid);
+  assert.equal(rIncomplete.structuredContent.finalMessage, null);
+  assert.equal(rIncomplete.structuredContent.resumable, true);
+});
+
+test("treats whitespace-only final agent_message as incomplete", async (t) => {
+  const f = fixture(t, { mode: "whitespace-final" });
+  const { structuredContent, isError } = await invoke(f, "codex_exec", { cwd: f.cwd, prompt: "Go." });
+  assert.equal(isError, true);
+  assert.equal(structuredContent.status, "incomplete");
+  assert.equal(structuredContent.sessionId, "thread-ws-1");
+  assert.equal(structuredContent.finalMessage, null);
+  assert.equal(structuredContent.resumable, true);
+});
+
+test("reports incomplete review output explicitly", async (t) => {
+  const f = fixture(t, { mode: "empty-review" });
+  const { text, structuredContent, isError } = await invoke(f, "codex_review", { cwd: f.cwd });
+  assert.equal(isError, true);
+  assert.deepEqual(structuredContent, {
+    status: "incomplete",
+    target: "uncommitted",
+    ref: null,
+    commitSha: null,
+    focused: false,
+    output: null,
+    error: "Codex review finished without output."
+  });
+  assert.equal(text, "Codex review finished without output.");
+});
+
+test("reports start and phase progress for codex_review, codex_doctor, and item.started", async (t) => {
+  const f = fixture(t, { mode: "item-started" });
+  const { replies } = await runServer(
+    f,
+    rpc(1, "tools/call", { name: "codex_review", arguments: { cwd: f.cwd }, _meta: { progressToken: "rev" } }),
+    rpc(2, "tools/call", { name: "codex_doctor", arguments: { cwd: f.cwd }, _meta: { progressToken: "doc" } }),
+    rpc(3, "tools/call", { name: "codex_exec", arguments: { cwd: f.cwd, prompt: "Go" }, _meta: { progressToken: "exec" } })
+  );
+  const progressByToken = (token) => replies
+    .filter((entry) => entry.method === "notifications/progress" && entry.params.progressToken === token)
+    .map((entry) => entry.params.message);
+  assert.deepEqual(progressByToken("rev"), ["Starting Codex review (uncommitted)"]);
+  assert.deepEqual(progressByToken("doc"), [
+    `Starting Codex doctor (${f.cwd})`,
+    "Checking Codex version",
+    "Running Codex diagnostics"
+  ]);
+  assert.deepEqual(progressByToken("exec"), [
+    "Starting Codex exec (read-only)",
+    "Codex session started: thread-123",
+    "Codex is running a command",
+    "Codex produced a response"
+  ]);
+  const docReply = replies.find((entry) => entry.id === 2);
+  assert.deepEqual(docReply.result.structuredContent, {
+    status: "completed",
+    version: "codex-cli 0.test",
+    report: "Summary checks passed.",
+    output: "codex-cli 0.test\n\nSummary checks passed."
+  });
 });
 
 test("answers ping while Codex child is running", async (t) => {

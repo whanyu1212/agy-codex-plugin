@@ -5,7 +5,7 @@ import { text } from "node:stream/consumers";
 import { parseArgs } from "node:util";
 import { terminateActiveCommands } from "./codex-command.mjs";
 import {
-  defaultTimeoutMs, doctorTimeoutMs, efforts, maxTimeoutMs, minTimeoutMs,
+  createProgressReporter, defaultTimeoutMs, doctorTimeoutMs, efforts, maxTimeoutMs, minTimeoutMs,
   runDoctor, runExec, runOperation, runResume, runReview, sandboxes
 } from "./codex-ops.mjs";
 
@@ -108,9 +108,20 @@ async function main([name, ...args]) {
     }
     toolArgs.prompt = prompt;
   }
-  const output = await runOperation(run, toolArgs, { name, signal: controller.signal, timeoutMs });
+  const onEvent = createProgressReporter((message) => {
+    if (!controller.signal.aborted) {
+      process.stderr.write(`[codex] ${message}\n`);
+    }
+  });
+  const outcome = await runOperation(run, toolArgs, { name, signal: controller.signal, onEvent, timeoutMs });
   if (!controller.signal.aborted) {
-    process.stdout.write(`${output}\n`);
+    if (outcome.cliOutput !== null && outcome.cliOutput !== undefined) {
+      process.stdout.write(`${outcome.cliOutput}\n`);
+    }
+    if (outcome.isError) {
+      process.stderr.write(`${outcome.structuredContent?.error ?? outcome.text}\n`);
+      process.exitCode = 1;
+    }
   }
 }
 

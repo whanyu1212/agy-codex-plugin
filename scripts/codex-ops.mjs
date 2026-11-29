@@ -14,20 +14,170 @@ export const defaultTimeoutMs = 600_000;
 export const doctorTimeoutMs = 60_000;
 const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const missingSessionPattern = /(?:no rollout found\b|(?:session|thread|conversation|rollout)\b[^\n]*\b(?:not found|does not exist|missing|expired|ephemeral|unavailable)|no (?:such|recent|recorded|previous|matching) (?:session|thread|conversation)|unknown (?:session|thread)|(?:cannot|failed to) resume\b[^\n]*(?:session|thread)?)/i;
+const timeoutErrorCode = "CODEX_TIMEOUT";
+const itemProgressIntervalMs = 1_000;
+
+const itemPhaseLabels = Object.freeze({
+  reasoning: { started: "Codex is reasoning", completed: "Codex finished reasoning" },
+  command_execution: { started: "Codex is running a command", completed: "Codex finished running a command" },
+  file_change: { started: "Codex is editing files", completed: "Codex finished editing files" },
+  patch: { started: "Codex is editing files", completed: "Codex finished editing files" },
+  mcp_tool_call: { started: "Codex is calling a tool", completed: "Codex finished calling a tool" },
+  web_search: { started: "Codex is searching the web", completed: "Codex finished searching the web" },
+  agent_message: { started: "Codex is drafting a response", completed: "Codex produced a response" }
+});
+
+const namedPhaseLabels = Object.freeze({
+  version: "Checking Codex version",
+  diagnostics: "Running Codex diagnostics"
+});
+
+export function formatProgressMessage(event) {
+  if (!event || typeof event !== "object") {
+    return null;
+  }
+  if (event.kind === "start") {
+    return event.scope
+      ? `Starting Codex ${event.mode} (${event.scope})`
+      : `Starting Codex ${event.mode}`;
+  }
+  if (event.kind === "session") {
+    return `Codex session started: ${event.sessionId}`;
+  }
+  if (event.kind === "phase") {
+    return namedPhaseLabels[event.phase] ?? `Codex phase: ${event.phase}`;
+  }
+  if (event.kind === "item") {
+    const state = event.state === "started" ? "started" : "completed";
+    const mapped = itemPhaseLabels[event.itemType]?.[state];
+    if (mapped) {
+      return mapped;
+    }
+    return state === "started"
+      ? `Codex started step (${event.itemType})`
+      : `Codex completed step (${event.itemType})`;
+  }
+  return null;
+}
+
+export function createProgressReporter(emit, { itemIntervalMs = itemProgressIntervalMs } = {}) {
+  let lastItem = -Infinity;
+  return (event) => {
+    const message = formatProgressMessage(event);
+    if (!message) {
+      return;
+    }
+    if (event.kind === "item") {
+      const now = performance.now();
+      if (now - lastItem < itemIntervalMs) {
+        return;
+      }
+      lastItem = now;
+    }
+    emit(message, event);
+  };
+}
+
+function isTimeoutError(error) {
+  return error?.code === timeoutErrorCode;
+}
+
+function formatSessionText(payload) {
+  const meta = [];
+  if (payload.sessionId) {
+    meta.push(`sessionId: ${payload.sessionId} (${payload.resumable ? "resumable" : "non-resumable"})`);
+  }
+  if (payload.worktreePath) {
+    meta.push(`worktreePath: ${payload.worktreePath}`);
+  }
+  if (payload.status === "completed") {
+    return [payload.finalMessage, meta.join("\n")].filter(Boolean).join("\n\n");
+  }
+  return [payload.error, meta.join("\n")].filter(Boolean).join("\n");
+}
+
+function buildSessionOutcome({ status, sessionId, finalMessage, resumable, repoRoot, worktreePath, error }) {
+  const structuredContent = {
+    status,
+    sessionId: sessionId ?? null,
+    finalMessage: finalMessage ?? null,
+    resumable: Boolean(resumable),
+    repoRoot: repoRoot ?? null,
+    worktreePath: worktreePath ?? null,
+    ...(error ? { error } : {})
+  };
+  return {
+    status,
+    isError: status !== "completed",
+    text: formatSessionText(structuredContent),
+    cliOutput: JSON.stringify(structuredContent),
+    structuredContent
+  };
+}
+
+function normalizeFinalMessage(message) {
+  return typeof message === "string" && message.trim() ? message : null;
+}
+
+function resumeHint(sessionId, resumable) {
+  if (!resumable || !sessionId) {
+    return "";
+  }
+  return ` Session ${sessionId} can be resumed with codex_resume (CLI: resume --session ${sessionId}).`;
+}
+
+async function resolveRecoveredWorktreePath(candidate, {
+  allowCandidate = false,
+  cwd,
+  sourceRoot = null,
+  fallback = null,
+  callerSignal
+}) {
+  if (!allowCandidate || !candidate) {
+    return fallback;
+  }
+  const recoverySignal = callerSignal
+    ? AbortSignal.any([callerSignal, AbortSignal.timeout(1_000)])
+    : AbortSignal.timeout(1_000);
+  const verified = await verifyDirectory(candidate, recoverySignal);
+  if (!verified) {
+    return fallback;
+  }
+  if (cwd && sourceRoot) {
+    return resolveWorktreeSubdir(verified, cwd, sourceRoot, recoverySignal);
+  }
+  return verified;
+}
 
 export async function runOperation(run, args, { name, signal, onEvent, timeoutMs }) {
   signal.throwIfAborted();
   const timeout = new AbortController();
   const executionSignal = AbortSignal.any([signal, timeout.signal]);
   const timer = setTimeout(() => {
-    timeout.abort(new Error(`${name} timed out after ${timeoutMs} ms.`));
+    const error = new Error(`${name} timed out after ${timeoutMs} ms.`);
+    error.code = timeoutErrorCode;
+    timeout.abort(error);
   }, timeoutMs).unref();
   try {
     const toolArgs = args.cwd === undefined ? args : { ...args, cwd: await validateCwd(args.cwd, executionSignal) };
     const report = onEvent && ((event) => {
       if (!executionSignal.aborted) onEvent(event);
     });
-    return await run(toolArgs, executionSignal, report);
+    const outcome = await run(toolArgs, executionSignal, report, signal);
+    signal.throwIfAborted();
+    return outcome;
+  } catch (error) {
+    signal.throwIfAborted();
+    if (isTimeoutError(error)) {
+      return {
+        status: "timed_out",
+        isError: true,
+        text: error.message,
+        cliOutput: null,
+        structuredContent: { status: "timed_out", error: error.message }
+      };
+    }
+    throw error;
   } finally {
     clearTimeout(timer);
   }
@@ -57,7 +207,7 @@ function commandOutput({ stdout, stderr }) {
   return cleanOutput(stdout) || cleanOutput(stderr);
 }
 
-export async function runReview({ cwd, target = "uncommitted", base, commit, prompt, effort }, signal) {
+export async function runReview({ cwd, target = "uncommitted", base, commit, prompt, effort }, signal, onEvent) {
   if (target !== "base" && base !== undefined) {
     throw new Error("base can only be used when target is base.");
   }
@@ -78,16 +228,45 @@ export async function runReview({ cwd, target = "uncommitted", base, commit, pro
       throw new Error(`Cannot resolve Git ref ${JSON.stringify(ref)} to a commit. ${error.message}`, { cause: error });
     }
   }
+  const focused = prompt !== undefined;
+  const scopeBase = target === "uncommitted"
+    ? "uncommitted"
+    : target === "commit"
+      ? `commit ${sha.slice(0, 7)}`
+      : `base ${ref}`;
+  const scope = focused ? `${scopeBase}, focused` : scopeBase;
+  onEvent?.({ kind: "start", mode: "review", scope });
+
   const args = ["exec", "-s", defaultSandbox, ...effortArgs(effort), "review"];
-  if (prompt !== undefined) {
+  let output;
+  if (focused) {
     const header = sha === undefined ? target : `${target} ${sha}`;
-    return commandOutput(await runCodex([...args, "-"], { cwd, input: `Target: ${header}\n\n${prompt}`, signal }));
+    output = commandOutput(await runCodex([...args, "-"], { cwd, input: `Target: ${header}\n\n${prompt}`, signal }));
+  } else {
+    args.push(`--${target}`);
+    if (ref !== undefined) {
+      args.push(target === "commit" || ref.startsWith("-") ? sha : ref);
+    }
+    output = commandOutput(await runCodex(args, { cwd, signal }));
   }
-  args.push(`--${target}`);
-  if (ref !== undefined) {
-    args.push(target === "commit" || ref.startsWith("-") ? sha : ref);
-  }
-  return commandOutput(await runCodex(args, { cwd, signal }));
+  const incomplete = !output;
+  const error = incomplete ? "Codex review finished without output." : undefined;
+  const structuredContent = {
+    status: incomplete ? "incomplete" : "completed",
+    target,
+    ref: ref ?? null,
+    commitSha: sha ?? null,
+    focused,
+    output: output || null,
+    ...(error ? { error } : {})
+  };
+  return {
+    status: structuredContent.status,
+    isError: incomplete,
+    text: output || error,
+    cliOutput: output || null,
+    structuredContent
+  };
 }
 
 async function verifyDirectory(candidatePath, signal) {
@@ -1175,7 +1354,7 @@ async function resolveLatestSessionForCwd(cwd, repoRoot, codexHome, signal) {
   return firstMatchedId;
 }
 
-export async function runExec({ cwd, prompt, sandbox = defaultSandbox, model, worktree, ephemeral, effort }, signal, onEvent) {
+export async function runExec({ cwd, prompt, sandbox = defaultSandbox, model, worktree, ephemeral, effort }, signal, onEvent, callerSignal) {
   if (worktree && ephemeral) {
     throw new Error("worktree and ephemeral cannot be combined.");
   }
@@ -1189,6 +1368,19 @@ export async function runExec({ cwd, prompt, sandbox = defaultSandbox, model, wo
   const sqliteHome = await resolveSqliteHome(codexHome, cwd, signal);
   const codexEnv = resolveCodexEnv(codexHome, sqliteHome);
   const beforeGit = await listGitWorktrees(cwd, signal);
+  const repoRoot = beforeGit?.repoRoot ?? null;
+  const containingWorktreeRoot = findContainingWorktree(cwd, beforeGit);
+  const containingWorktree = containingWorktreeRoot !== null ? cwd : null;
+  const sourceRoot = containingWorktreeRoot ?? repoRoot;
+  const scopeParts = [sandbox];
+  if (worktree) {
+    scopeParts.push("worktree");
+  }
+  if (ephemeral) {
+    scopeParts.push("ephemeral");
+  }
+  onEvent?.({ kind: "start", mode: "exec", scope: scopeParts.join(", ") });
+
   const args = ["exec", "--json", "-s", sandbox, "-C", cwd, ...effortArgs(effort)];
   if (model !== undefined) {
     args.push("-m", model);
@@ -1199,60 +1391,140 @@ export async function runExec({ cwd, prompt, sandbox = defaultSandbox, model, wo
   if (ephemeral) {
     args.push("--ephemeral");
   }
-  const { result } = await runCodex([...args, "-"], {
-    input: prompt, signal, env: codexEnv, events: collectExecEvents({ fallbackToStdout: true, onEvent })
-  });
-  let worktreePath = null;
-  if (worktree) {
-    let wtRoot = null;
-    const afterGit = beforeGit ? await listGitWorktrees(cwd, signal) : null;
-    const owned = await findOwnedWorktrees(result.sessionId, afterGit, signal);
-    if (owned.length === 1) {
-      wtRoot = owned[0];
-    } else if (owned.length > 1 && beforeGit) {
-      const beforeSet = new Set(beforeGit.worktrees.map((entry) => entry.path));
-      const addedOwned = owned.filter((entry) => !beforeSet.has(entry));
-      if (addedOwned.length === 1) {
-        wtRoot = addedOwned[0];
-      }
+  const events = collectExecEvents({ fallbackToStdout: true, onEvent });
+  let result;
+  try {
+    ({ result } = await runCodex([...args, "-"], {
+      input: prompt, signal, env: codexEnv, events
+    }));
+  } catch (error) {
+    const captured = events.snapshot();
+    if (isTimeoutError(error)) {
+      const resumable = Boolean(captured.sessionId) && !ephemeral;
+      const worktreePath = await resolveRecoveredWorktreePath(captured.worktreePath, {
+        allowCandidate: Boolean(worktree),
+        cwd,
+        sourceRoot,
+        fallback: containingWorktree,
+        callerSignal
+      });
+      return buildSessionOutcome({
+        status: "timed_out",
+        sessionId: captured.sessionId,
+        finalMessage: normalizeFinalMessage(captured.finalMessage),
+        resumable,
+        repoRoot,
+        worktreePath,
+        error: `${error.message}${resumeHint(captured.sessionId, resumable)}`
+      });
     }
-    if (!wtRoot && owned.length === 0 && result.worktreePath) {
-      wtRoot = await verifyDirectory(result.worktreePath, signal);
+    signal.throwIfAborted();
+    if (captured.sessionId) {
+      const resumable = !ephemeral;
+      const worktreePath = await resolveRecoveredWorktreePath(captured.worktreePath, {
+        allowCandidate: Boolean(worktree),
+        cwd,
+        sourceRoot,
+        fallback: containingWorktree,
+        callerSignal
+      });
+      return buildSessionOutcome({
+        status: "error",
+        sessionId: captured.sessionId,
+        finalMessage: normalizeFinalMessage(captured.finalMessage),
+        resumable,
+        repoRoot,
+        worktreePath,
+        error: `${error.message}${resumeHint(captured.sessionId, resumable)}`
+      });
     }
-    if (!wtRoot && owned.length === 0 && beforeGit && afterGit) {
-      const beforeSet = new Set(beforeGit.worktrees.map((entry) => entry.path));
-      const added = afterGit.worktrees.filter((entry) => entry.exists && !beforeSet.has(entry.path));
-      const eligibleAdded = [];
-      for (const entry of added) {
-        const owner = await readWorktreeOwner(entry.path, signal);
-        if (owner !== null && (!result.sessionId || owner.toLowerCase() !== result.sessionId.toLowerCase())) {
-          continue;
-        }
-        eligibleAdded.push(entry);
-      }
-      if (eligibleAdded.length === 1) {
-        wtRoot = eligibleAdded[0].path;
-      }
-    }
-    if (wtRoot) {
-      const sourceRoot = findContainingWorktree(cwd, beforeGit) ?? beforeGit?.repoRoot ?? null;
-      worktreePath = await resolveWorktreeSubdir(wtRoot, cwd, sourceRoot, signal);
-    }
-  } else if (findContainingWorktree(cwd, beforeGit) !== null) {
-    worktreePath = cwd;
+    throw error;
   }
-  const repoRoot = beforeGit?.repoRoot ?? null;
+  let worktreePath = null;
+  try {
+    if (worktree) {
+      let wtRoot = null;
+      const afterGit = beforeGit ? await listGitWorktrees(cwd, signal) : null;
+      const owned = await findOwnedWorktrees(result.sessionId, afterGit, signal);
+      if (owned.length === 1) {
+        wtRoot = owned[0];
+      } else if (owned.length > 1 && beforeGit) {
+        const beforeSet = new Set(beforeGit.worktrees.map((entry) => entry.path));
+        const addedOwned = owned.filter((entry) => !beforeSet.has(entry));
+        if (addedOwned.length === 1) {
+          wtRoot = addedOwned[0];
+        }
+      }
+      if (!wtRoot && owned.length === 0 && result.worktreePath) {
+        wtRoot = await verifyDirectory(result.worktreePath, signal);
+      }
+      if (!wtRoot && owned.length === 0 && beforeGit && afterGit) {
+        const beforeSet = new Set(beforeGit.worktrees.map((entry) => entry.path));
+        const added = afterGit.worktrees.filter((entry) => entry.exists && !beforeSet.has(entry.path));
+        const eligibleAdded = [];
+        for (const entry of added) {
+          const owner = await readWorktreeOwner(entry.path, signal);
+          if (owner !== null && (!result.sessionId || owner.toLowerCase() !== result.sessionId.toLowerCase())) {
+            continue;
+          }
+          eligibleAdded.push(entry);
+        }
+        if (eligibleAdded.length === 1) {
+          wtRoot = eligibleAdded[0].path;
+        }
+      }
+      if (wtRoot) {
+        worktreePath = await resolveWorktreeSubdir(wtRoot, cwd, sourceRoot, signal);
+      }
+    } else if (containingWorktree !== null) {
+      worktreePath = containingWorktree;
+    }
+  } catch (error) {
+    if (isTimeoutError(error)) {
+      const resumable = Boolean(result.sessionId) && !ephemeral;
+      const recoveredWorktree = await resolveRecoveredWorktreePath(result.worktreePath, {
+        allowCandidate: Boolean(worktree),
+        cwd,
+        sourceRoot,
+        fallback: containingWorktree,
+        callerSignal
+      });
+      return buildSessionOutcome({
+        status: "timed_out",
+        sessionId: result.sessionId,
+        finalMessage: normalizeFinalMessage(result.finalMessage),
+        resumable,
+        repoRoot,
+        worktreePath: recoveredWorktree,
+        error: `${error.message}${resumeHint(result.sessionId, resumable)}`
+      });
+    }
+    throw error;
+  }
   const resumable = Boolean(result.sessionId) && !ephemeral;
-  return JSON.stringify({
+  const finalMessage = normalizeFinalMessage(result.finalMessage);
+  if (finalMessage === null) {
+    return buildSessionOutcome({
+      status: "incomplete",
+      sessionId: result.sessionId,
+      finalMessage: null,
+      resumable,
+      repoRoot,
+      worktreePath,
+      error: `Codex finished without a final agent message.${resumeHint(result.sessionId, resumable)}`
+    });
+  }
+  return buildSessionOutcome({
+    status: "completed",
     sessionId: result.sessionId,
-    finalMessage: result.finalMessage,
+    finalMessage,
     resumable,
     repoRoot,
     worktreePath
   });
 }
 
-export async function runResume({ cwd, prompt, sessionId, last = false, sandbox = defaultSandbox, effort }, signal, onEvent) {
+export async function runResume({ cwd, prompt, sessionId, last = false, sandbox = defaultSandbox, effort }, signal, onEvent, callerSignal) {
   if (sessionId !== undefined && last) {
     throw new Error(
       "sessionId and last cannot be combined. Pass sessionId to resume a specific session or last to resume the most recent session."
@@ -1267,6 +1539,7 @@ export async function runResume({ cwd, prompt, sessionId, last = false, sandbox 
   const sqliteHome = await resolveSqliteHome(codexHome, cwd, signal);
   const codexEnv = resolveCodexEnv(codexHome, sqliteHome);
   const gitInfo = await listGitWorktrees(cwd, signal);
+  const repoRoot = gitInfo?.repoRoot ?? null;
 
   let targetSessionId;
   let normalizedRequestedUuid = null;
@@ -1296,88 +1569,153 @@ export async function runResume({ cwd, prompt, sessionId, last = false, sandbox 
 
   let effectiveCwd = cwd;
   let resolvedWorktreePath = null;
-  const ownedWorktrees = await findOwnedWorktrees(targetSessionId, gitInfo, signal);
-  const containingOwned = ownedWorktrees.find((wt) => isSameOrChildPath(cwd, wt)) ?? null;
-  if (containingOwned) {
-    resolvedWorktreePath = cwd;
-  } else if (ownedWorktrees.length === 1) {
-    const wtRoot = ownedWorktrees[0];
-    const recordedCwd = await findSessionCwdById(targetSessionId, cwd, codexHome, signal);
-    const sourceRoot = findContainingWorktree(cwd, gitInfo) ?? gitInfo?.repoRoot ?? null;
-    const targetDir = recordedCwd && isSameOrChildPath(recordedCwd, wtRoot)
-      ? recordedCwd
-      : await resolveWorktreeSubdir(wtRoot, cwd, sourceRoot, signal);
-    effectiveCwd = targetDir;
-    resolvedWorktreePath = targetDir;
-  } else if (ownedWorktrees.length > 1) {
-    throw new Error(
-      `Codex session ${JSON.stringify(targetSessionId)} owns multiple worktrees (${ownedWorktrees.join(", ")}). Pass the intended worktree path explicitly as cwd (CLI: --cwd).`
-    );
-  } else {
-    const missingWorktree = await findMissingOwnedWorktree(targetSessionId, cwd, gitInfo, codexHome, signal);
-    if (missingWorktree) {
+  let events = null;
+  const fallbackWorktree = () => resolvedWorktreePath
+    ?? (findContainingWorktree(effectiveCwd, gitInfo) !== null ? effectiveCwd : null);
+  try {
+    const ownedWorktrees = await findOwnedWorktrees(targetSessionId, gitInfo, signal);
+    const containingOwned = ownedWorktrees.find((wt) => isSameOrChildPath(cwd, wt)) ?? null;
+    if (containingOwned) {
+      resolvedWorktreePath = cwd;
+    } else if (ownedWorktrees.length === 1) {
+      const wtRoot = ownedWorktrees[0];
+      const recordedCwd = await findSessionCwdById(targetSessionId, cwd, codexHome, signal);
+      const sourceRoot = findContainingWorktree(cwd, gitInfo) ?? gitInfo?.repoRoot ?? null;
+      const targetDir = recordedCwd && isSameOrChildPath(recordedCwd, wtRoot)
+        ? recordedCwd
+        : await resolveWorktreeSubdir(wtRoot, cwd, sourceRoot, signal);
+      effectiveCwd = targetDir;
+      resolvedWorktreePath = targetDir;
+    } else if (ownedWorktrees.length > 1) {
       throw new Error(
-        `Managed worktree ${JSON.stringify(missingWorktree)} for Codex session ${JSON.stringify(targetSessionId)} is no longer available on disk. Refusing to resume in ${JSON.stringify(cwd)}. Restore the worktree or start a fresh task with codex_exec (CLI: exec).`
+        `Codex session ${JSON.stringify(targetSessionId)} owns multiple worktrees (${ownedWorktrees.join(", ")}). Pass the intended worktree path explicitly as cwd (CLI: --cwd).`
+      );
+    } else {
+      const missingWorktree = await findMissingOwnedWorktree(targetSessionId, cwd, gitInfo, codexHome, signal);
+      if (missingWorktree) {
+        throw new Error(
+          `Managed worktree ${JSON.stringify(missingWorktree)} for Codex session ${JSON.stringify(targetSessionId)} is no longer available on disk. Refusing to resume in ${JSON.stringify(cwd)}. Restore the worktree or start a fresh task with codex_exec (CLI: exec).`
+        );
+      }
+    }
+
+    onEvent?.({ kind: "start", mode: "resume", scope: `${sandbox}, session ${targetSessionId}` });
+
+    const args = ["exec", "-s", sandbox, ...effortArgs(effort), "resume", "--json"];
+    // A resolved session identifier can begin with a dash. Keep it in the positional arguments.
+    if (targetSessionId.startsWith("-")) {
+      args.push("--");
+    }
+    args.push(targetSessionId);
+
+    events = collectExecEvents({ fallbackToStdout: true, onEvent });
+    let result;
+    try {
+      ({ result } = await runCodex([...args, "-"], {
+        cwd: effectiveCwd, input: prompt, signal, env: codexEnv, events
+      }));
+    } catch (error) {
+      if (isTimeoutError(error)) {
+        throw error;
+      }
+      signal.throwIfAborted();
+      if (missingSessionPattern.test(error.message)) {
+        if (sessionId !== undefined) {
+          throw new Error(
+            `Cannot resume Codex session ${JSON.stringify(sessionId)}. It may be missing, expired, created in another repository, or started with --ephemeral. Verify the sessionId or start a fresh task with codex_exec (CLI: exec).\n${error.message}`,
+            { cause: error }
+          );
+        }
+        if (last) {
+          throw new Error(
+            `No resumable Codex session found in ${JSON.stringify(cwd)}. Start a fresh task with codex_exec (CLI: exec) first.\n${error.message}`,
+            { cause: error }
+          );
+        }
+      }
+      const captured = events.snapshot();
+      if (captured.sessionId) {
+        const worktreePath = resolvedWorktreePath ?? await resolveRecoveredWorktreePath(captured.worktreePath, {
+          allowCandidate: true,
+          fallback: fallbackWorktree(),
+          callerSignal
+        });
+        return buildSessionOutcome({
+          status: "error",
+          sessionId: captured.sessionId,
+          finalMessage: normalizeFinalMessage(captured.finalMessage),
+          resumable: true,
+          repoRoot,
+          worktreePath,
+          error: `${error.message}${resumeHint(captured.sessionId, true)}`
+        });
+      }
+      throw error;
+    }
+    const normalizedReturnedUuid = normalizeUuid(result.sessionId);
+    if (
+      normalizedRequestedUuid
+      && result.sessionId
+      && normalizedReturnedUuid !== normalizedRequestedUuid
+    ) {
+      throw new Error(
+        `Codex did not resume requested session ${JSON.stringify(targetSessionId)}; it started ${JSON.stringify(result.sessionId)} instead. Verify the original sessionId and repository, or start a fresh task with codex_exec (CLI: exec).`
       );
     }
-  }
-
-  const args = ["exec", "-s", sandbox, ...effortArgs(effort), "resume", "--json"];
-  // A resolved session identifier can begin with a dash. Keep it in the positional arguments.
-  if (targetSessionId.startsWith("-")) {
-    args.push("--");
-  }
-  args.push(targetSessionId);
-
-  let result;
-  try {
-    ({ result } = await runCodex([...args, "-"], {
-      cwd: effectiveCwd, input: prompt, signal, env: codexEnv, events: collectExecEvents({ fallbackToStdout: true, onEvent })
-    }));
+    const effectiveSessionId = result.sessionId ?? targetSessionId;
+    const resumable = Boolean(effectiveSessionId);
+    const worktreePath = resolvedWorktreePath
+      ?? (result.worktreePath ? await verifyDirectory(result.worktreePath, signal) : null)
+      ?? fallbackWorktree();
+    const finalMessage = normalizeFinalMessage(result.finalMessage);
+    if (finalMessage === null) {
+      return buildSessionOutcome({
+        status: "incomplete",
+        sessionId: effectiveSessionId,
+        finalMessage: null,
+        resumable,
+        repoRoot,
+        worktreePath,
+        error: `Codex finished without a final agent message.${resumeHint(effectiveSessionId, resumable)}`
+      });
+    }
+    return buildSessionOutcome({
+      status: "completed",
+      sessionId: effectiveSessionId,
+      finalMessage,
+      resumable,
+      repoRoot,
+      worktreePath
+    });
   } catch (error) {
-    signal.throwIfAborted();
-    if (missingSessionPattern.test(error.message)) {
-      if (sessionId !== undefined) {
-        throw new Error(
-          `Cannot resume Codex session ${JSON.stringify(sessionId)}. It may be missing, expired, created in another repository, or started with --ephemeral. Verify the sessionId or start a fresh task with codex_exec (CLI: exec).\n${error.message}`,
-          { cause: error }
-        );
-      }
-      if (last) {
-        throw new Error(
-          `No resumable Codex session found in ${JSON.stringify(cwd)}. Start a fresh task with codex_exec (CLI: exec) first.\n${error.message}`,
-          { cause: error }
-        );
-      }
+    if (isTimeoutError(error)) {
+      const captured = events?.snapshot() ?? { sessionId: null, finalMessage: null, worktreePath: null };
+      const recoveredSessionId = captured.sessionId ?? targetSessionId;
+      const resumable = Boolean(recoveredSessionId);
+      const worktreePath = resolvedWorktreePath ?? await resolveRecoveredWorktreePath(captured.worktreePath, {
+        allowCandidate: true,
+        fallback: fallbackWorktree(),
+        callerSignal
+      });
+      return buildSessionOutcome({
+        status: "timed_out",
+        sessionId: recoveredSessionId,
+        finalMessage: normalizeFinalMessage(captured.finalMessage),
+        resumable,
+        repoRoot,
+        worktreePath,
+        error: `${error.message}${resumeHint(recoveredSessionId, resumable)}`
+      });
     }
     throw error;
   }
-  const normalizedReturnedUuid = normalizeUuid(result.sessionId);
-  if (
-    normalizedRequestedUuid
-    && result.sessionId
-    && normalizedReturnedUuid !== normalizedRequestedUuid
-  ) {
-    throw new Error(
-      `Codex did not resume requested session ${JSON.stringify(targetSessionId)}; it started ${JSON.stringify(result.sessionId)} instead. Verify the original sessionId and repository, or start a fresh task with codex_exec (CLI: exec).`
-    );
-  }
-  const resumable = Boolean(result.sessionId);
-  const repoRoot = gitInfo?.repoRoot ?? null;
-  const worktreePath = resolvedWorktreePath
-    ?? (result.worktreePath ? await verifyDirectory(result.worktreePath, signal) : null)
-    ?? (findContainingWorktree(effectiveCwd, gitInfo) !== null ? effectiveCwd : null);
-  return JSON.stringify({
-    sessionId: result.sessionId,
-    finalMessage: result.finalMessage,
-    resumable,
-    repoRoot,
-    worktreePath
-  });
 }
 
-export async function runDoctor({ cwd }, signal) {
+export async function runDoctor({ cwd }, signal, onEvent) {
+  onEvent?.({ kind: "start", mode: "doctor", scope: cwd ?? "environment" });
+  onEvent?.({ kind: "phase", phase: "version" });
   const version = await runCodex(["--version"], { cwd, signal });
+  onEvent?.({ kind: "phase", phase: "diagnostics" });
   let report;
   try {
     report = await runCodex(["doctor", "--summary"], { cwd, signal });
@@ -1388,5 +1726,19 @@ export async function runDoctor({ cwd }, signal) {
     }
     report = await runCodex(["doctor"], { cwd, signal });
   }
-  return [commandOutput(version), commandOutput(report)].filter(Boolean).join("\n\n");
+  const versionText = commandOutput(version);
+  const reportText = commandOutput(report);
+  const output = [versionText, reportText].filter(Boolean).join("\n\n");
+  return {
+    status: "completed",
+    isError: false,
+    text: output,
+    cliOutput: output,
+    structuredContent: {
+      status: "completed",
+      version: versionText || null,
+      report: reportText || null,
+      output
+    }
+  };
 }

@@ -132,7 +132,7 @@ export function collectExecEvents({ fallbackToStdout = false, onEvent } = {}) {
   let finalMessage = null;
   let worktreePath = null;
 
-  function parseLine() {
+  function parseLine(emitEvents = true) {
     const text = cleanOutput(line.text());
     if (line.truncated) {
       // Codex writes the event type before the payload, including oversized items.
@@ -142,13 +142,15 @@ export function collectExecEvents({ fallbackToStdout = false, onEvent } = {}) {
       }
       sawEvents = true;
       const [prefix, type] = event;
-      if (type === "item.completed" || type === "agent_message") {
-        const completedItem = /^\s*,\s*"item"\s*:\s*\{(?:\s*"id"\s*:\s*"[^"]*"\s*,)?\s*"type"\s*:\s*"([^"]+)"/;
-        const itemType = type === "item.completed" ? (completedItem.exec(text.slice(prefix.length))?.[1] ?? type) : type;
-        if (itemType === "agent_message") {
+      if (type === "item.started" || type === "item.completed" || type === "agent_message") {
+        const itemPattern = /^\s*,\s*"item"\s*:\s*\{(?:\s*"id"\s*:\s*"[^"]*"\s*,)?\s*"type"\s*:\s*"([^"]+)"/;
+        const itemType = type === "agent_message" ? type : (itemPattern.exec(text.slice(prefix.length))?.[1] ?? type);
+        if (type !== "item.started" && itemType === "agent_message") {
           finalMessage = truncationMarker;
         }
-        onEvent?.({ kind: "item", itemType });
+        if (emitEvents) {
+          onEvent?.({ kind: "item", state: type === "item.started" ? "started" : "completed", itemType });
+        }
       }
       return;
     }
@@ -166,7 +168,9 @@ export function collectExecEvents({ fallbackToStdout = false, onEvent } = {}) {
       const id = event.thread_id ?? event.session_id;
       if (typeof id === "string") {
         sessionId = id;
-        onEvent?.({ kind: "session", sessionId: id });
+        if (emitEvents) {
+          onEvent?.({ kind: "session", sessionId: id });
+        }
       }
     }
     if (event.type === "thread.started" || event.type === "session.started" || event.type === "worktree.created") {
@@ -175,13 +179,20 @@ export function collectExecEvents({ fallbackToStdout = false, onEvent } = {}) {
         worktreePath = candidate;
       }
     }
+    if (event.type === "item.started") {
+      if (emitEvents) {
+        const itemType = typeof event.item?.type === "string" ? event.item.type : event.type;
+        onEvent?.({ kind: "item", state: "started", itemType });
+      }
+      return;
+    }
     const item = event.type === "item.completed" ? event.item : event;
     if (item?.type === "agent_message") {
       finalMessage = typeof item.text === "string" ? item.text : null;
     }
-    if (event.type === "item.completed" || event.type === "agent_message") {
+    if (emitEvents && (event.type === "item.completed" || event.type === "agent_message")) {
       const itemType = typeof item?.type === "string" ? item.type : event.type;
-      onEvent?.({ kind: "item", itemType });
+      onEvent?.({ kind: "item", state: "completed", itemType });
     }
   }
 
@@ -196,8 +207,16 @@ export function collectExecEvents({ fallbackToStdout = false, onEvent } = {}) {
       }
       line.append(chunk.subarray(start));
     },
+    flush() {
+      parseLine(false);
+      line = boundedOutput();
+    },
+    snapshot() {
+      return { sessionId, finalMessage, worktreePath };
+    },
     finish(stdout) {
       parseLine();
+      line = boundedOutput();
       return {
         sessionId,
         finalMessage: !sawEvents && fallbackToStdout ? cleanOutput(stdout) : finalMessage,
@@ -304,7 +323,10 @@ export function runCommand(command, args, {
       const complete = () => {
         activeChildren.delete(terminate);
         signal.removeEventListener("abort", terminate);
-        signal.throwIfAborted();
+        if (signal.aborted) {
+          events?.flush?.();
+          signal.throwIfAborted();
+        }
         const output = { stdout: stdout.text(), stderr: stderr.text() };
         if (spawnError) {
           const message = spawnError.code === "ENOENT"
@@ -313,14 +335,17 @@ export function runCommand(command, args, {
           throw new Error(message, { cause: spawnError });
         }
         if (failOnTruncatedOutput && stdout.truncated) {
+          events?.flush?.();
           throw new Error(`${label} output exceeded ${outputLimit} bytes.`);
         }
         if (code !== 0) {
+          events?.flush?.();
           const status = exitSignal ? `was terminated by ${exitSignal}` : `exited with code ${code}`;
           const details = [cleanOutput(output.stderr), cleanOutput(output.stdout)].filter(Boolean).join("\n");
           throw new Error(`${label} ${status}.${details ? `\n${details}` : ""}`);
         }
         if (stdinError) {
+          events?.flush?.();
           throw new Error(`Could not send input to ${label}: ${stdinError.message}`, { cause: stdinError });
         }
         return { ...output, result: events?.finish(output.stdout) };
