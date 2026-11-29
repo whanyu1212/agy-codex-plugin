@@ -27,7 +27,7 @@ const invocation = {
   argv,
   cwd: process.cwd(),
   input,
-  ...(process.env.FAKE_CODEX_LOG_HOME ? { codexHome: process.env.CODEX_HOME } : {})
+  ...(process.env.FAKE_CODEX_LOG_HOME ? { codexHome: process.env.CODEX_HOME, codexSqliteHome: process.env.CODEX_SQLITE_HOME } : {})
 };
 const holding = [
   "hold", "group-hold", "trap-term", "cancel-progress",
@@ -950,18 +950,22 @@ test("reports missing codex, auth failure, and git readiness with remediation on
   assert.equal(nonAuthRes.structuredContent.auth.status, "error");
   assert.ok(!nonAuthRes.structuredContent.remediation.some((s) => /codex login/i.test(s)));
 
-  // Relative CODEX_HOME is normalized for both auth.json detection and spawned codex.
+  // Relative CODEX_HOME and CODEX_SQLITE_HOME are normalized for auth.json detection and spawned codex.
   const fRelHome = fixture(t);
   const relHome = "rel-doctor-home";
+  const relSqliteHome = "rel-sqlite-home";
   const absHome = path.join(fRelHome.root, relHome);
+  const absSqliteHome = path.join(fRelHome.cwd, relSqliteHome);
   fs.mkdirSync(absHome, { recursive: true });
+  fs.mkdirSync(absSqliteHome, { recursive: true });
   fs.writeFileSync(path.join(absHome, "auth.json"), "{}");
   fRelHome.codexHome = relHome;
-  fRelHome.extraEnv = { FAKE_CODEX_LOG_HOME: "1" };
+  fRelHome.extraEnv = { FAKE_CODEX_LOG_HOME: "1", CODEX_SQLITE_HOME: relSqliteHome };
   const relRes = await invoke(fRelHome, "codex_doctor", { cwd: fRelHome.cwd });
   assert.equal(relRes.isError, false);
   assert.equal(relRes.structuredContent.auth.source, "auth.json");
   assert.equal(relRes.invocations[0].codexHome, absHome);
+  assert.equal(relRes.invocations[0].codexSqliteHome, absSqliteHome);
 
   // Broken git stub on PATH must report git.status === "error" with remediation.
   if (!isWindows) {

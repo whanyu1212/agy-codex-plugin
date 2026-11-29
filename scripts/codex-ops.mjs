@@ -467,7 +467,7 @@ function resolveCodexEnv(codexHome, sqliteHome) {
     env ??= { ...process.env };
     env.CODEX_HOME = codexHome;
   }
-  if (process.env.CODEX_SQLITE_HOME?.trim()) {
+  if (sqliteHome && process.env.CODEX_SQLITE_HOME?.trim()) {
     env ??= { ...process.env };
     env.CODEX_SQLITE_HOME = sqliteHome;
   }
@@ -1780,6 +1780,7 @@ export async function runResume({ cwd, prompt, sessionId, last = false, sandbox 
 
 export async function runDoctor({ cwd, route = "cli", json = false } = {}, signal, onEvent) {
   const codexHome = resolveCodexHome();
-  const codexEnv = resolveCodexEnv(codexHome, null);
+  const sqliteHome = await resolveSqliteHome(codexHome, cwd ?? process.cwd(), signal);
+  const codexEnv = resolveCodexEnv(codexHome, sqliteHome);
   return executeDoctor({ cwd, route, json, codexHome, codexEnv }, signal, onEvent);
 }
