@@ -12,6 +12,7 @@ import { fileURLToPath } from "node:url";
 import zlib from "node:zlib";
 import { envWithPath, fakeCodexPath, writeFakeCodex } from "./fixtures/fake-codex.mjs";
 import { resolveRecoveredWorktreePath } from "../scripts/codex-ops.mjs";
+import { buildReviewPrompt, fencedBlock, parsePorcelainZ, parseReviewOutput } from "../scripts/codex-review.mjs";
 
 const SERVER = fileURLToPath(new URL("../scripts/mcp-server.mjs", import.meta.url));
 const isWindows = process.platform === "win32";
@@ -55,7 +56,23 @@ function start() {
   recordInvocation();
   switch (argv.includes("review") ? "review" : argv[0]) {
     case "review":
-      if (mode !== "empty-review") {
+      if (mode === "review-clean") {
+        console.log(JSON.stringify({ summary: "No issues found.", findings: [] }));
+      } else if (mode === "review-findings") {
+        const fence = String.fromCharCode(96).repeat(3);
+        console.log(fence + "json\n" + JSON.stringify({
+          summary: "Found 1 bug.",
+          findings: [{
+            severity: "P1",
+            file: "app.js",
+            line: 2,
+            title: "Null dereference",
+            scenario: "Crashes when payload is null.",
+            suggestion: "Check payload before reading fields."
+          }],
+          reReview: [{ file: "app.js", line: 2, status: "still_present", note: "Still unchecked." }]
+        }) + "\n" + fence);
+      } else if (mode !== "empty-review") {
         console.log("Review complete.");
       }
       break;
@@ -346,6 +363,16 @@ function initGit(f) {
   return git(f, "rev-parse", "HEAD");
 }
 
+function commitFile(f, relPath, content, message = `Add ${relPath}`) {
+  const fullPath = path.join(f.cwd, relPath);
+  fs.mkdirSync(path.dirname(fullPath), { recursive: true });
+  fs.writeFileSync(fullPath, content);
+  git(f, "add", "--", relPath);
+  git(f, "-c", "user.name=MCP test", "-c", "user.email=mcp@example.invalid", "-c", "commit.gpgsign=false",
+    "commit", "-qm", message);
+  return git(f, "rev-parse", "HEAD");
+}
+
 function expectsReply(request) {
   if (typeof request === "string") {
     return true;
@@ -457,8 +484,8 @@ test("initializes and lists typed tools", async (t) => {
 
   const expected = {
     codex_review: [["cwd"], {
-      cwd: "string", target: "string", base: "string", commit: "string", prompt: "string",
-      effort: "string", timeoutMs: "integer"
+      cwd: "string", target: "string", base: "string", commit: "string", mode: "string",
+      prompt: "string", priorFindings: "array", effort: "string", timeoutMs: "integer"
     }],
     codex_exec: [["cwd", "prompt"], {
       cwd: "string", prompt: "string", sandbox: "string", model: "string", worktree: "boolean", ephemeral: "boolean",
@@ -522,19 +549,27 @@ test("exec resolves symlink traversal", async (t) => {
   assert.deepEqual(invocations.map(({ argv }) => argv), [["exec", "--json", "-s", "read-only", "-C", f.cwd, "-"]]);
 });
 
-for (const [label, options] of [
-  ["uncommitted", {}],
-  ["base", { target: "base", base: "main" }],
-  ["commit", { target: "commit", commit: "HEAD" }]
+for (const [label, options, setup] of [
+  ["uncommitted", {}, (f) => {
+    initGit(f);
+    fs.writeFileSync(path.join(f.cwd, "app.js"), "export const x = 1;\n");
+    return { baseSha: null, headSha: null, commitSha: null, extraScope: { staged: 0, unstaged: 0, untracked: 1 } };
+  }],
+  ["base", { target: "base", base: "main" }, (f) => {
+    const baseSha = initGit(f);
+    git(f, "checkout", "-qb", "feature");
+    const headSha = commitFile(f, "app.js", "export const x = 2;\n");
+    return { baseSha, headSha, commitSha: null, extraScope: {} };
+  }],
+  ["commit", { target: "commit", commit: "HEAD" }, (f) => {
+    initGit(f);
+    const commitSha = commitFile(f, "app.js", "export const x = 3;\n");
+    return { baseSha: null, headSha: null, commitSha, extraScope: {} };
+  }]
 ]) {
   test(`reviews ${label} changes`, async (t) => {
     const f = fixture(t);
-    const sha = options.target ? initGit(f) : null;
-    const header = sha ? `${label} ${sha}` : label;
-    const targetArgs = [`--${label}`];
-    if (sha) {
-      targetArgs.push(label === "commit" ? sha : options.base);
-    }
+    const { baseSha, headSha, commitSha, extraScope } = setup(f);
     const prompt = "Check framing.\nKeep the answer short.";
     const { replies, invocations } = await runServer(
       f,
@@ -547,19 +582,39 @@ for (const [label, options] of [
         content: [{ type: "text", text: "Review complete." }],
         structuredContent: {
           status: "completed",
-          target: options.target ?? "uncommitted",
-          ref: options.base ?? options.commit ?? null,
-          commitSha: sha,
+          mode: "standard",
+          scope: {
+            target: options.target ?? "uncommitted",
+            ref: options.base ?? options.commit ?? null,
+            baseSha,
+            headSha,
+            commitSha,
+            files: ["app.js"],
+            fileCount: 1,
+            ...extraScope,
+            diffTruncated: false
+          },
           focused: id === 2,
+          reReview: false,
+          summary: null,
+          findings: [],
+          findingCount: 0,
+          structured: false,
           output: "Review complete."
         },
         isError: false
       });
     }
-    assert.deepEqual(invocations.sort((left, right) => left.input.length - right.input.length), [
-      { argv: ["exec", "-s", "read-only", "review", ...targetArgs], cwd: f.cwd, input: "" },
-      { argv: ["exec", "-s", "read-only", "review", "-"], cwd: f.cwd, input: `Target: ${header}\n\n${prompt}` }
-    ]);
+    assert.equal(invocations.length, 2);
+    const sorted = invocations.sort((left, right) => left.input.length - right.input.length);
+    for (const invocation of sorted) {
+      assert.deepEqual(invocation.argv, ["exec", "-s", "read-only", "review", "-"]);
+      assert.equal(invocation.cwd, f.cwd);
+      assert.match(invocation.input, /## Resolved Review Scope \(Authoritative\)/);
+      assert.match(invocation.input, /Changed files \(1\): app\.js/);
+    }
+    assert.doesNotMatch(sorted[0].input, /## Additional Focus/);
+    assert.match(sorted[1].input, /## Additional Focus\nCheck framing\.\nKeep the answer short\./);
   });
 }
 
@@ -585,15 +640,19 @@ test("pins dash-prefixed base refs", async (t) => {
   const f = fixture(t);
   const sha = initGit(f);
   git(f, "update-ref", "refs/tags/-review", sha);
+  const headSha = commitFile(f, "app.js", "export const x = 1;\n");
 
-  const { isError, invocations } = await invoke(f, "codex_review", { cwd: f.cwd, target: "base", base: "-review" });
+  const { isError, structuredContent, invocations } = await invoke(f, "codex_review", { cwd: f.cwd, target: "base", base: "-review" });
   assert.equal(isError, false);
-  assert.deepEqual(invocations.map(({ argv }) => argv), [["exec", "-s", "read-only", "review", "--base", sha]]);
+  assert.equal(structuredContent.scope.baseSha, sha);
+  assert.equal(structuredContent.scope.headSha, headSha);
+  assert.deepEqual(invocations.map(({ argv }) => argv), [["exec", "-s", "read-only", "review", "-"]]);
 });
 
 test("ignores relative PATH entries", async (t) => {
   const f = fixture(t);
-  const sha = initGit(f);
+  initGit(f);
+  const sha = commitFile(f, "app.js", "export const x = 1;\n");
   const relativeBin = "relative-bin";
   f.pathPrefix = [relativeBin];
   if (isWindows) {
@@ -612,9 +671,10 @@ test("ignores relative PATH entries", async (t) => {
     }
   }
 
-  const { isError, invocations } = await invoke(f, "codex_review", { cwd: f.cwd, target: "commit", commit: "HEAD" });
+  const { isError, structuredContent, invocations } = await invoke(f, "codex_review", { cwd: f.cwd, target: "commit", commit: "HEAD" });
   assert.equal(isError, false);
-  assert.deepEqual(invocations.map(({ argv }) => argv), [["exec", "-s", "read-only", "review", "--commit", sha]]);
+  assert.equal(structuredContent.scope.commitSha, sha);
+  assert.deepEqual(invocations.map(({ argv }) => argv), [["exec", "-s", "read-only", "review", "-"]]);
 });
 
 const sessionUuid = "11111111-1111-4111-8111-111111111111";
@@ -709,6 +769,10 @@ for (const [name, effort, subcommand, timeoutMs] of [
 ]) {
   test(`sets effort for ${name}`, async (t) => {
     const f = fixture(t);
+    if (name === "codex_review") {
+      initGit(f);
+      fs.writeFileSync(path.join(f.cwd, "app.js"), "export const x = 1;\n");
+    }
     if (name === "codex_resume") writeSessionRollout(f, sessionUuid, f.cwd);
     const extra = name === "codex_resume" ? { last: true } : {};
     const { isError, invocations } = await invoke(f, name, {
@@ -843,6 +907,9 @@ test("rejects invalid tool arguments", async (t) => {
     ["codex_review", { cwd: f.cwd, commit: "abc123" }, /commit can only be used when target is commit/],
     ["codex_review", { cwd: f.cwd, target: "base", base: "main", commit: "abc123" }, /commit can only be used when target is commit/],
     ["codex_review", { cwd: f.cwd, prompt: "" }, /prompt must not be empty/],
+    ["codex_review", { cwd: f.cwd, mode: "turbo" }, /mode must be one of: standard, adversarial/],
+    ["codex_review", { cwd: f.cwd, priorFindings: [] }, /priorFindings must contain at least 1 item/],
+    ["codex_review", { cwd: f.cwd, priorFindings: [{ file: "app.js" }] }, /priorFindings\[0\]\.scenario is required/],
     ["codex_exec", { cwd: f.cwd, prompt: "" }, /prompt must not be empty/],
     ["codex_exec", { cwd: f.cwd, prompt: "Hello", sandbox: "danger-full-access" }, /sandbox must be one of/],
     ["codex_exec", { cwd: f.cwd, prompt: "Hello", worktree: "true" }, /worktree must be a boolean/],
@@ -873,7 +940,7 @@ test("rejects invalid tool arguments", async (t) => {
 
 test("reports missing Codex binary", async (t) => {
   const f = fixture(t, { withCodex: false });
-  const { text, isError, invocations } = await invoke(f, "codex_review", { cwd: f.cwd });
+  const { text, isError, invocations } = await invoke(f, "codex_exec", { cwd: f.cwd, prompt: "Hello" });
   assert.equal(isError, true);
   assert.match(text, /Codex.*PATH/);
   assert.deepEqual(invocations, []);
@@ -1975,22 +2042,212 @@ test("treats whitespace-only final agent_message as incomplete", async (t) => {
 
 test("reports incomplete review output explicitly", async (t) => {
   const f = fixture(t, { mode: "empty-review" });
+  initGit(f);
+  fs.writeFileSync(path.join(f.cwd, "app.js"), "export const x = 1;\n");
   const { text, structuredContent, isError } = await invoke(f, "codex_review", { cwd: f.cwd });
   assert.equal(isError, true);
   assert.deepEqual(structuredContent, {
     status: "incomplete",
-    target: "uncommitted",
-    ref: null,
-    commitSha: null,
+    mode: "standard",
+    scope: {
+      target: "uncommitted",
+      ref: null,
+      baseSha: null,
+      headSha: null,
+      commitSha: null,
+      files: ["app.js"],
+      fileCount: 1,
+      staged: 0,
+      unstaged: 0,
+      untracked: 1,
+      diffTruncated: false
+    },
     focused: false,
+    reReview: false,
+    summary: null,
+    findings: [],
+    findingCount: 0,
+    structured: false,
     output: null,
     error: "Codex review finished without output."
   });
   assert.equal(text, "Codex review finished without output.");
 });
 
+test("returns empty status fast without spawning Codex on clean diffs", async (t) => {
+  const f = fixture(t);
+  initGit(f);
+  for (const args of [
+    { cwd: f.cwd },
+    { cwd: f.cwd, target: "base", base: "main" },
+    { cwd: f.cwd, target: "commit", commit: "HEAD" }
+  ]) {
+    const { text, structuredContent, isError, invocations } = await invoke(f, "codex_review", args);
+    assert.equal(isError, false);
+    assert.equal(structuredContent.status, "empty");
+    assert.equal(structuredContent.findingCount, 0);
+    assert.deepEqual(structuredContent.findings, []);
+    assert.equal(structuredContent.scope.fileCount, 0);
+    assert.match(text, /^Nothing to review:/);
+    assert.deepEqual(invocations, []);
+  }
+});
+
+test("returns structured findings, adversarial rubric, and re-review results on codex_review", async (t) => {
+  const fClean = fixture(t, { mode: "review-clean" });
+  initGit(fClean);
+  fs.writeFileSync(path.join(fClean.cwd, "app.js"), "export const ok = true;\n");
+  const cleanRes = await invoke(fClean, "codex_review", { cwd: fClean.cwd, mode: "adversarial" });
+  assert.equal(cleanRes.isError, false);
+  assert.equal(cleanRes.structuredContent.status, "completed");
+  assert.equal(cleanRes.structuredContent.mode, "adversarial");
+  assert.equal(cleanRes.structuredContent.findingCount, 0);
+  assert.equal(cleanRes.structuredContent.summary, "No issues found.");
+  assert.match(cleanRes.text, /No issues found\./);
+  assert.match(cleanRes.invocations[0].input, /skeptical, adversarial/i);
+
+  const fFindings = fixture(t, { mode: "review-findings" });
+  initGit(fFindings);
+  fs.writeFileSync(path.join(fFindings.cwd, "app.js"), "export const bad = null;\n");
+  const res = await invoke(fFindings, "codex_review", {
+    cwd: fFindings.cwd,
+    priorFindings: [{ severity: "P1", file: "app.js", line: 2, title: "Null dereference", scenario: "Crashes on null." }]
+  });
+  assert.equal(res.isError, false);
+  assert.equal(res.structuredContent.status, "completed");
+  assert.equal(res.structuredContent.reReview, true);
+  assert.equal(res.structuredContent.findingCount, 1);
+  assert.deepEqual(res.structuredContent.findings, [{
+    severity: "P1",
+    file: "app.js",
+    line: 2,
+    title: "Null dereference",
+    scenario: "Crashes when payload is null.",
+    suggestion: "Check payload before reading fields."
+  }]);
+  assert.deepEqual(res.structuredContent.reReviewResults, [{
+    file: "app.js",
+    line: 2,
+    status: "still_present",
+    note: "Still unchecked."
+  }]);
+  assert.match(res.text, /\[P1\] app\.js:2 — Null dereference/);
+  assert.match(res.text, /\[still_present\] app\.js:2: Still unchecked\./);
+
+  // Round-trip structuredContent.findings (including suggestion and nullable line/title) back into priorFindings.
+  const roundTrip = await invoke(fFindings, "codex_review", {
+    cwd: fFindings.cwd,
+    priorFindings: [
+      ...res.structuredContent.findings,
+      { severity: "P2", file: "app.js", line: null, title: null, scenario: "Nullable fields work.", suggestion: null }
+    ]
+  });
+  assert.equal(roundTrip.isError, false);
+  assert.equal(roundTrip.structuredContent.reReview, true);
+});
+
+test("parses porcelain-z, fenced/prose review outputs, and escapes/closes diff fences", async (t) => {
+  const porcelain = parsePorcelainZ(
+    "R  new name.js\0old name.js\0MM both.js\0?? untracked file.md\0!! ignored.log\0"
+  );
+  assert.deepEqual(porcelain, {
+    files: ["new name.js", "both.js", "untracked file.md"],
+    staged: ["new name.js", "both.js"],
+    unstaged: ["both.js"],
+    untracked: ["untracked file.md"]
+  });
+
+  // Multiple fenced blocks: earlier non-review block is skipped, final review block is parsed.
+  const multiFence = parseReviewOutput([
+    "Here is context:",
+    "```json\n{\"unrelated\": true}\n```",
+    "Final review:",
+    "```json\n{\"summary\":\"All good.\",\"findings\":[]}\n```"
+  ].join("\n"));
+  assert.equal(multiFence.structured, true);
+  assert.equal(multiFence.summary, "All good.");
+  assert.deepEqual(multiFence.findings, []);
+
+  // Prose containing braces before an un-fenced JSON review object.
+  const withBraces = parseReviewOutput(
+    'Checked foo({a: 1}) and bar().\n{"summary":"1 bug","findings":[{"severity":"P1","file":"a.js","line":3,"scenario":"Crashes."}]}'
+  );
+  assert.equal(withBraces.structured, true);
+  assert.equal(withBraces.findings.length, 1);
+
+  // Malformed finding entry must fall back to structured: false instead of claiming no issues.
+  const malformed = parseReviewOutput(JSON.stringify({
+    summary: "Found issue",
+    findings: [{ message: "missing file and scenario" }]
+  }));
+  assert.equal(malformed.structured, false);
+  assert.deepEqual(malformed.findings, []);
+
+  // Backticks inside diff/untracked content must use a longer fence and keep ## Output Format outside the fence.
+  const f = fixture(t);
+  initGit(f);
+  const bigMarkdown = "```js\n" + "console.log('x');\n".repeat(9_000) + "```\n";
+  fs.writeFileSync(path.join(f.cwd, "doc.md"), bigMarkdown);
+  git(f, "add", "doc.md");
+  const { isError, structuredContent, invocations } = await invoke(f, "codex_review", { cwd: f.cwd });
+  assert.equal(isError, false);
+  assert.equal(structuredContent.scope.diffTruncated, true);
+  const sentPrompt = invocations[0].input;
+  const outputIdx = sentPrompt.indexOf("\n## Output Format\n");
+  assert.ok(outputIdx > 0);
+  const beforeOutput = sentPrompt.slice(0, outputIdx);
+  const fourTickFenceCount = (beforeOutput.match(/^````/gm) ?? []).length;
+  assert.equal(fourTickFenceCount, 2, "diff fence containing triple backticks must be opened and closed with 4 backticks");
+  assert.match(fencedBlock("```"), /^````\n```\n````$/);
+  assert.match(buildReviewPrompt({ mode: "standard", scope: { fileCount: 1, files: ["a.js"], diffTruncated: false }, scopeLabel: "uncommitted", diffText: "", diffCommands: [] }), /## Output Format/);
+});
+
+test("ignores diff.relative=true from subdirectory and matches first-parent merge scope", async (t) => {
+  const f = fixture(t);
+  initGit(f);
+  git(f, "config", "diff.relative", "true");
+  const subDir = path.join(f.cwd, "packages", "sub");
+  fs.mkdirSync(subDir, { recursive: true });
+  commitFile(f, "packages/sub/keep.txt", "keep\n", "Add subdir");
+
+  git(f, "checkout", "-qb", "feature");
+  commitFile(f, "other/outside.js", "export const outside = 1;\n", "Change outside subdir");
+
+  const baseFromSub = await invoke(f, "codex_review", { cwd: subDir, target: "base", base: "main" });
+  assert.equal(baseFromSub.isError, false);
+  assert.equal(baseFromSub.structuredContent.status, "completed");
+  assert.deepEqual(baseFromSub.structuredContent.scope.files, ["other/outside.js"]);
+
+  // Create a divergent branch on main, then test both a regular merge and an -s ours merge.
+  git(f, "checkout", "-q", "main");
+  commitFile(f, "main-only.js", "export const mainOnly = 1;\n", "Main-side change");
+  git(f, "-c", "user.name=MCP test", "-c", "user.email=mcp@example.invalid", "-c", "commit.gpgsign=false",
+    "merge", "-q", "--no-ff", "-m", "Merge feature", "feature");
+  const mergeSha = git(f, "rev-parse", "HEAD");
+  const mergeRes = await invoke(f, "codex_review", { cwd: subDir, target: "commit", commit: mergeSha });
+  assert.equal(mergeRes.isError, false);
+  assert.equal(mergeRes.structuredContent.status, "completed");
+  assert.deepEqual(mergeRes.structuredContent.scope.files, ["other/outside.js"]);
+  assert.doesNotMatch(mergeRes.invocations[0].input, /main-only\.js/);
+
+  // An -s ours merge introduces no first-parent diff and must return empty without spawning Codex.
+  git(f, "checkout", "-qb", "side");
+  commitFile(f, "side-only.js", "export const side = 1;\n", "Side-only change");
+  git(f, "checkout", "-q", "main");
+  git(f, "-c", "user.name=MCP test", "-c", "user.email=mcp@example.invalid", "-c", "commit.gpgsign=false",
+    "merge", "-q", "-s", "ours", "-m", "Ours merge", "side");
+  const oursSha = git(f, "rev-parse", "HEAD");
+  const oursRes = await invoke(f, "codex_review", { cwd: f.cwd, target: "commit", commit: oursSha });
+  assert.equal(oursRes.isError, false);
+  assert.equal(oursRes.structuredContent.status, "empty");
+  assert.deepEqual(oursRes.structuredContent.scope.files, []);
+  assert.equal(oursRes.invocations.length, mergeRes.invocations.length);
+});
+
 test("reports start and phase progress for codex_review, codex_doctor, and item.started", async (t) => {
   const f = fixture(t, { mode: "item-started" });
+  initGit(f);
+  fs.writeFileSync(path.join(f.cwd, "app.js"), "export const x = 1;\n");
   const { replies } = await runServer(
     f,
     rpc(1, "tools/call", { name: "codex_review", arguments: { cwd: f.cwd }, _meta: { progressToken: "rev" } }),

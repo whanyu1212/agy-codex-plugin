@@ -26,40 +26,31 @@ under review.
 ## Steps
 
 1. **Choose the target flag**. Use `--uncommitted` by default, `--base <ref>`
-   for a branch diff, or `--commit <ref>` for a single commit. The runner
-   adds the target to the stdin prompt and resolves Git refs to commit SHAs.
+   for a branch diff, or `--commit <ref>` for a single commit. The runner uses
+   the same shared Git scope resolution and empty-diff preflight as
+   `/codex-review`, enforcing the exact scoped diff and returning fast on clean
+   diffs without spawning Codex.
 
-2. **Verify there are changes to review**:
-   - Uncommitted: `git status --short --untracked-files=all && git diff --shortstat --cached && git diff --shortstat`
-   - For a branch or commit, pass the supplied ref as a shell-quoted argument.
-     With the ref in `$ref`, run `git rev-parse --verify --end-of-options "${ref}^{commit}"`
-     before using the resulting SHA with `git diff --shortstat <sha>...HEAD` or
-     `git show --stat --oneline <sha>`.
-   - If nothing changed, inform the user and stop.
-
-3. **Run the bundled review command via `run_command`** with the adversarial
-   rubric on stdin. Use `WaitMsBeforeAsync: 500` for medium or large diffs so
-   Antigravity wakes you up when done, or `10000` for a 1–2 file diff. If the
-   command backgrounds, tell the user and stop calling tools until Antigravity
-   notifies you. Replace the target flag as needed and append any user-specified
-   focus area under `Additional focus`.
+2. **Run the bundled review command via `run_command`** with `--mode adversarial`.
+   Use `WaitMsBeforeAsync: 500` for medium or large diffs so Antigravity wakes
+   you up when done, or `10000` for a small diff. If the command backgrounds,
+   tell the user and stop calling tools until Antigravity notifies you.
 
    ```bash
-   node "<plugin-root>/scripts/codex-run.mjs" review --uncommitted --prompt-stdin <<'EOF'
-   Perform a skeptical, adversarial code review of these changes. Assume bugs are hiding until proven otherwise.
+   node "<plugin-root>/scripts/codex-run.mjs" review --uncommitted --mode adversarial
+   ```
 
-   Focus on:
-   1. Flawed assumptions, broken invariants, and state-transition gaps.
-   2. Concurrency, TOCTOU races, partial-failure handling, and resource leaks.
-   3. Error handling, silent failures, boundary/null/empty-input edge cases.
-   4. Security, auth/permission boundaries, and injection or path-traversal risks.
-   5. Behavioral regressions and missing or weak test coverage.
+   If the user specifies an extra focus area, pass it on stdin with
+   `--prompt-stdin`:
 
-   Ignore style nits. Report only concrete, evidence-backed findings with file paths, line numbers, failure scenarios, and suggested fixes.
+   ```bash
+   node "<plugin-root>/scripts/codex-run.mjs" review --uncommitted --mode adversarial --prompt-stdin <<'EOF'
+   Pay extra attention to auth boundaries and concurrent state transitions.
    EOF
    ```
 
-   If the runner script is unavailable, use `codex exec -s read-only review -`
-   with the same rubric and put the scope in a `Target:` line in the prompt.
+   For targeted re-review after fixes, pass `--prior-findings <path>`. If the
+   runner script is unavailable, use `codex exec -s read-only review -` with an
+   explicit target scope and adversarial rubric on stdin.
 
-4. **Present the findings** directly to the user without altering any files.
+3. **Present the findings** directly to the user without altering any files.

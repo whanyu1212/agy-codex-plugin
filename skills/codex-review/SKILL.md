@@ -30,21 +30,15 @@ Resolve `<plugin-root>` two levels up from the directory containing this
      `--base <branch>`
    - **Single commit** (e.g. `--commit <sha>`):
      `--commit <sha>`
+   - **Targeted re-review after fixes**: pass `--prior-findings <path>` pointing
+     to a JSON file of prior findings (or prior `--json` review output).
 
-2. **Check git state first** so you do not run an empty review and can choose
-   foreground vs. background execution:
-   - For uncommitted changes:
-     `git status --short --untracked-files=all && git diff --shortstat --cached && git diff --shortstat`
-   - For a branch or commit, pass the supplied ref as a shell-quoted argument.
-     With the ref in `$ref`, run `git rev-parse --verify --end-of-options "${ref}^{commit}"`
-     before using the resulting SHA with `git diff --shortstat <sha>...HEAD` or
-     `git show --stat --oneline <sha>`.
-   - If there are no changes to review, report that clearly and stop.
-
-3. **Run the bundled review command via `run_command`**:
-   - **Small diff** (roughly 1–2 files changed): run in the foreground with
-     `WaitMsBeforeAsync: 10000`.
-   - **Larger or unclear diff**: launch with `WaitMsBeforeAsync: 500` so the
+2. **Run the bundled review command via `run_command`**. The runner performs
+   shared Git scope resolution and empty-diff preflight automatically—clean
+   diffs return immediately without spawning Codex and are clearly distinguished
+   from a completed review with zero findings:
+   - For quick/small reviews, use `WaitMsBeforeAsync: 10000`.
+   - For larger or unclear diffs, launch with `WaitMsBeforeAsync: 500` so the
      command continues in the background and Antigravity notifies you
      automatically upon completion (tell the user the review is running and stop
      calling tools until notified).
@@ -54,9 +48,12 @@ Resolve `<plugin-root>` two levels up from the directory containing this
    node "<plugin-root>/scripts/codex-run.mjs" review --uncommitted
    node "<plugin-root>/scripts/codex-run.mjs" review --base main
    node "<plugin-root>/scripts/codex-run.mjs" review --commit abc1234
+   node "<plugin-root>/scripts/codex-run.mjs" review --uncommitted --prior-findings prior-findings.json
    ```
 
-   If the runner script is unavailable, use `codex exec -s read-only review`
-   with the same target flag and the validated ref where applicable.
+   Pass `--json` when you need machine-readable structured output (including
+   resolved scope metadata and findings). If the runner script is unavailable,
+   use `codex exec -s read-only review` with the same target flag and a
+   validated ref where applicable.
 
-4. **Return the review output** cleanly to the user without modifying any files.
+3. **Return the review output** cleanly to the user without modifying any files.

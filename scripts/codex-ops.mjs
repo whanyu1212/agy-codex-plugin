@@ -4,6 +4,12 @@ import path from "node:path";
 import process from "node:process";
 import zlib from "node:zlib";
 import { cleanOutput, collectExecEvents, runCodex, runGit, withAbort } from "./codex-command.mjs";
+import {
+  buildReviewPrompt, formatReviewText, normalizePriorFindings, parseReviewOutput,
+  resolveReviewScope, reviewModes, reviewSeverities
+} from "./codex-review.mjs";
+
+export { reviewModes, reviewSeverities };
 
 export const defaultSandbox = "read-only";
 export const sandboxes = Object.freeze([defaultSandbox, "workspace-write"]);
@@ -230,64 +236,107 @@ function commandOutput({ stdout, stderr }) {
   return cleanOutput(stdout) || cleanOutput(stderr);
 }
 
-export async function runReview({ cwd, target = "uncommitted", base, commit, prompt, effort }, signal, onEvent) {
-  if (target !== "base" && base !== undefined) {
-    throw new Error("base can only be used when target is base.");
+export async function runReview({
+  cwd, target = "uncommitted", base, commit, prompt, effort, mode = "standard", priorFindings, json = false
+}, signal, onEvent) {
+  if (!reviewModes.includes(mode)) {
+    throw new Error(`mode must be one of: ${reviewModes.join(", ")}.`);
   }
-  if (target !== "commit" && commit !== undefined) {
-    throw new Error("commit can only be used when target is commit.");
-  }
-  const ref = { base, commit }[target];
-  if (target !== "uncommitted" && ref === undefined) {
-    throw new Error(`${target} is required when target is ${target}.`);
-  }
-  let sha;
-  if (ref !== undefined) {
-    try {
-      const { stdout } = await runGit(["rev-parse", "--verify", "--end-of-options", `${ref}^{commit}`], { cwd, signal });
-      sha = stdout.trim();
-    } catch (error) {
-      signal.throwIfAborted();
-      throw new Error(`Cannot resolve Git ref ${JSON.stringify(ref)} to a commit. ${error.message}`, { cause: error });
-    }
-  }
+  const normalizedPrior = normalizePriorFindings(priorFindings);
+  const { empty, scope, scopeLabel, diffText, diffCommands } = await resolveReviewScope({ cwd, target, base, commit }, signal);
   const focused = prompt !== undefined;
-  const scopeBase = target === "uncommitted"
-    ? "uncommitted"
-    : target === "commit"
-      ? `commit ${sha.slice(0, 7)}`
-      : `base ${ref}`;
-  const scope = focused ? `${scopeBase}, focused` : scopeBase;
-  onEvent?.({ kind: "start", mode: "review", scope });
-
-  const args = ["exec", "-s", defaultSandbox, ...effortArgs(effort), "review"];
-  let output;
-  if (focused) {
-    const header = sha === undefined ? target : `${target} ${sha}`;
-    output = commandOutput(await runCodex([...args, "-"], { cwd, input: `Target: ${header}\n\n${prompt}`, signal }));
-  } else {
-    args.push(`--${target}`);
-    if (ref !== undefined) {
-      args.push(target === "commit" || ref.startsWith("-") ? sha : ref);
-    }
-    output = commandOutput(await runCodex(args, { cwd, signal }));
+  const reReview = normalizedPrior.length > 0;
+  const progressScope = [
+    scopeLabel,
+    mode === "adversarial" ? "adversarial" : null,
+    focused ? "focused" : null,
+    reReview ? "re-review" : null
+  ].filter(Boolean).join(", ");
+  if (empty) {
+    const summary = `Nothing to review: no changes in scope (${scopeLabel}).`;
+    const structuredContent = {
+      status: "empty",
+      mode,
+      scope,
+      focused,
+      reReview,
+      summary,
+      findings: [],
+      findingCount: 0,
+      structured: true,
+      output: null
+    };
+    const text = formatReviewText({ status: "empty", mode, scopeLabel, scope, summary, findings: [], reReview: [], structured: true, rawOutput: "" });
+    return {
+      status: "empty",
+      isError: false,
+      text,
+      cliOutput: json ? JSON.stringify(structuredContent) : text,
+      structuredContent
+    };
   }
-  const incomplete = !output;
-  const error = incomplete ? "Codex review finished without output." : undefined;
+
+  onEvent?.({ kind: "start", mode: "review", scope: progressScope });
+
+  const reviewPrompt = buildReviewPrompt({
+    mode, scope, scopeLabel, diffText, diffCommands, prompt, priorFindings: normalizedPrior
+  });
+  const args = ["exec", "-s", defaultSandbox, ...effortArgs(effort), "review", "-"];
+  const rawOutput = commandOutput(await runCodex(args, { cwd, input: reviewPrompt, signal }));
+  if (!rawOutput) {
+    const error = "Codex review finished without output.";
+    const structuredContent = {
+      status: "incomplete",
+      mode,
+      scope,
+      focused,
+      reReview,
+      summary: null,
+      findings: [],
+      findingCount: 0,
+      structured: false,
+      output: null,
+      error
+    };
+    return {
+      status: "incomplete",
+      isError: true,
+      text: error,
+      cliOutput: json ? JSON.stringify(structuredContent) : null,
+      structuredContent
+    };
+  }
+
+  const parsed = parseReviewOutput(rawOutput);
   const structuredContent = {
-    status: incomplete ? "incomplete" : "completed",
-    target,
-    ref: ref ?? null,
-    commitSha: sha ?? null,
+    status: "completed",
+    mode,
+    scope,
     focused,
-    output: output || null,
-    ...(error ? { error } : {})
+    reReview,
+    summary: parsed.summary,
+    findings: parsed.findings,
+    findingCount: parsed.findings.length,
+    ...(parsed.reReview.length > 0 ? { reReviewResults: parsed.reReview } : {}),
+    structured: parsed.structured,
+    output: rawOutput
   };
+  const text = formatReviewText({
+    status: "completed",
+    mode,
+    scopeLabel,
+    scope,
+    summary: parsed.summary,
+    findings: parsed.findings,
+    reReview: parsed.reReview,
+    structured: parsed.structured,
+    rawOutput
+  });
   return {
-    status: structuredContent.status,
-    isError: incomplete,
-    text: output || error,
-    cliOutput: output || null,
+    status: "completed",
+    isError: false,
+    text,
+    cliOutput: json ? JSON.stringify(structuredContent) : text,
     structuredContent
   };
 }
