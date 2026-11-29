@@ -5,7 +5,7 @@ import process from "node:process";
 import { createInterface } from "node:readline";
 import { terminateActiveCommands } from "./codex-command.mjs";
 import {
-  defaultSandbox, defaultTimeoutMs, doctorTimeoutMs, efforts, maxTimeoutMs, minTimeoutMs,
+  createProgressReporter, defaultSandbox, defaultTimeoutMs, doctorTimeoutMs, efforts, maxTimeoutMs, minTimeoutMs,
   runDoctor, runExec, runOperation, runResume, runReview, sandboxes
 } from "./codex-ops.mjs";
 
@@ -152,17 +152,25 @@ function validateArguments(args, schema) {
   }
 }
 
-function toolResult(text, isError = false) {
-  return { content: [{ type: "text", text }], isError };
+function toolResult(text, { isError = false, structuredContent } = {}) {
+  return {
+    content: [{ type: "text", text }],
+    ...(structuredContent !== undefined ? { structuredContent } : {}),
+    isError
+  };
 }
 
 async function callTool(tool, args = {}, signal, onEvent) {
   try {
     validateArguments(args, tool.inputSchema);
     const timeoutMs = args.timeoutMs ?? tool.inputSchema.properties.timeoutMs.default;
-    return toolResult(await runOperation(tool.run, args, { name: tool.name, signal, onEvent, timeoutMs }));
+    const outcome = await runOperation(tool.run, args, { name: tool.name, signal, onEvent, timeoutMs });
+    return toolResult(outcome.text, { isError: outcome.isError, structuredContent: outcome.structuredContent });
   } catch (error) {
-    return toolResult(error.message, true);
+    return toolResult(error.message, {
+      isError: true,
+      structuredContent: { status: "error", error: error.message }
+    });
   }
 }
 
@@ -174,26 +182,12 @@ function notify(method, params) {
 
 function progressReporter(id, controller, progressToken) {
   let progress = 0;
-  let lastItem = -Infinity;
-  return (event) => {
+  return createProgressReporter((message) => {
     if (controller.signal.aborted || activeCalls.get(id) !== controller) {
       return;
     }
-    let message;
-    if (event.kind === "session") {
-      message = `Codex session started: ${event.sessionId}`;
-    } else if (event.kind === "item") {
-      const now = performance.now();
-      if (now - lastItem < 1_000) {
-        return;
-      }
-      lastItem = now;
-      message = `Codex completed step (${event.itemType})`;
-    } else {
-      return;
-    }
     notify("notifications/progress", { progressToken, progress: ++progress, message });
-  };
+  });
 }
 
 function respond(id, payload) {

@@ -14,6 +14,7 @@ const isWindows = process.platform === "win32";
 const prompt = "Check `$(echo literal)`.\nKeep both lines.\n";
 const sessionUuid = "11111111-1111-4111-8111-111111111111";
 const execOutput = JSON.stringify({
+  status: "completed",
   sessionId: "thread-123",
   finalMessage: "Done.",
   resumable: true,
@@ -26,19 +27,24 @@ const path = require("node:path");
 const argv = process.argv.slice(2);
 const input = fs.readFileSync(0, "utf8");
 const log = process.env.FAKE_CODEX_LOG;
+const mode = process.env.FAKE_CODEX_MODE;
 const invocation = {
   argv,
   input,
   cwd: process.cwd(),
   ...(process.env.FAKE_CODEX_LOG_HOME ? { codexHome: process.env.CODEX_HOME } : {})
 };
-if (process.env.FAKE_CODEX_MODE === "trap-term") {
-  process.on("SIGTERM", () => fs.appendFileSync(log, '"trapped"\n'));
+if (mode === "trap-term" || mode === "timeout-after-session" || mode === "timeout-before-session") {
+  if (mode === "trap-term") {
+    process.on("SIGTERM", () => fs.appendFileSync(log, '"trapped"\n'));
+  }
   setInterval(() => {}, 60_000);
   invocation.pid = process.pid;
 }
 fs.appendFileSync(log, JSON.stringify(invocation) + "\n");
-if (invocation.pid === undefined) {
+if (mode === "timeout-after-session") {
+  console.log(JSON.stringify({ type: "thread.started", thread_id: "thread-timeout-1" }));
+} else if (invocation.pid === undefined) {
   if (argv[0] === "--version") {
     console.log("codex-cli 0.test");
   } else if (argv[0] === "doctor") {
@@ -46,7 +52,7 @@ if (invocation.pid === undefined) {
   } else if (argv.includes("review")) {
     console.log("Review complete.");
   } else {
-    if (process.env.FAKE_CODEX_MODE === "create-worktree") {
+    if (mode === "create-worktree") {
       const worktreeDir = path.join(path.dirname(log), "managed-worktree");
       execFileSync("git", ["worktree", "add", "--detach", worktreeDir, "HEAD"], {
         cwd: process.env.FAKE_CODEX_REPO || process.cwd(),
@@ -58,7 +64,11 @@ if (invocation.pid === undefined) {
       ? resumeArg
       : "thread-123";
     console.log(JSON.stringify({ type: "thread.started", thread_id: threadId }));
-    console.log(JSON.stringify({ type: "agent_message", text: "Done." }));
+    if (mode === "incomplete") {
+      console.log(JSON.stringify({ type: "turn.completed" }));
+    } else {
+      console.log(JSON.stringify({ type: "agent_message", text: "Done." }));
+    }
   }
 }
 `;
@@ -132,8 +142,12 @@ function invoke(f, args, input = "") {
   return { status: result.status, stdout: result.stdout, stderr: result.stderr };
 }
 
-function assertSuccess(f, flags, expected, input) {
-  assert.deepEqual(invoke(f, flags, input), { status: 0, stdout: expected, stderr: "" });
+function assertSuccess(f, flags, expected, input, expectedStderrPattern = /^\[codex\] Starting Codex /) {
+  const { status, stdout, stderr } = invoke(f, flags, input);
+  assert.equal(status, 0, stderr);
+  assert.equal(stdout, expected);
+  assert.match(stderr, expectedStderrPattern);
+  return stderr;
 }
 
 function assertRejected(f, flags, message, input) {
@@ -231,6 +245,7 @@ for (const [label, flags, setup, targetArg, expectedId] of [
     const f = fixture(t);
     setup(f);
     const expected = JSON.stringify({
+      status: "completed",
       sessionId: expectedId,
       finalMessage: "Done.",
       resumable: true,
@@ -263,6 +278,7 @@ test("rejects --last when no session exists in cwd", (t) => {
 test("marks ephemeral exec non-resumable", (t) => {
   const f = fixture(t);
   const expected = JSON.stringify({
+    status: "completed",
     sessionId: "thread-123",
     finalMessage: "Done.",
     resumable: false,
@@ -278,8 +294,9 @@ test("reports repoRoot and created worktreePath on exec", (t) => {
   initGit(f);
   const { status, stdout, stderr } = invoke(f, ["exec", "--sandbox", "workspace-write", "--worktree"], prompt);
   assert.equal(status, 0, stderr);
-  assert.equal(stderr, "");
+  assert.match(stderr, /\[codex\] Starting Codex exec \(workspace-write, worktree\)/);
   assert.deepEqual(JSON.parse(stdout), {
+    status: "completed",
     sessionId: "thread-123",
     finalMessage: "Done.",
     resumable: true,
@@ -295,8 +312,9 @@ test("reports repoRoot and containing worktreePath on resume", (t) => {
   execFileSync("git", ["worktree", "add", "--detach", wtDir, "HEAD"], { cwd: f.cwd, stdio: "ignore" });
   const { status, stdout, stderr } = invoke(f, ["resume", "--cwd", wtDir, "--session", sessionUuid], prompt);
   assert.equal(status, 0, stderr);
-  assert.equal(stderr, "");
+  assert.match(stderr, /\[codex\] Starting Codex resume \(read-only, session /);
   assert.deepEqual(JSON.parse(stdout), {
+    status: "completed",
     sessionId: sessionUuid,
     finalMessage: "Done.",
     resumable: true,
@@ -316,8 +334,9 @@ test("routes resume to owned managed worktree when invoked from main repo", (t) 
   );
   const { status, stdout, stderr } = invoke(f, ["resume", "--session", sessionUuid], prompt);
   assert.equal(status, 0, stderr);
-  assert.equal(stderr, "");
+  assert.match(stderr, /\[codex\] Starting Codex resume/);
   assert.deepEqual(JSON.parse(stdout), {
+    status: "completed",
     sessionId: sessionUuid,
     finalMessage: "Done.",
     resumable: true,
@@ -341,7 +360,7 @@ test("normalizes relative CODEX_HOME across lookup and spawned Codex", (t) => {
   f.env.FAKE_CODEX_LOG_HOME = "1";
   const { status, stdout, stderr } = invoke(f, ["resume", "--cwd", "..", "--last"], prompt);
   assert.equal(status, 0, stderr);
-  assert.equal(stderr, "");
+  assert.match(stderr, /\[codex\] Starting Codex resume/);
   assert.equal(JSON.parse(stdout).sessionId, sessionUuid);
   assert.equal(readLog(f)[0].cwd, f.root);
   assert.equal(readLog(f)[0].codexHome, absHome);
@@ -349,8 +368,80 @@ test("normalizes relative CODEX_HOME across lookup and spawned Codex", (t) => {
 
 test("reports version and diagnostics", (t) => {
   const f = fixture(t);
-  assertSuccess(f, ["doctor"], "codex-cli 0.test\n\nSummary checks passed.\n");
+  const stderr = assertSuccess(f, ["doctor"], "codex-cli 0.test\n\nSummary checks passed.\n");
+  assert.match(stderr, /\[codex\] Checking Codex version/);
+  assert.match(stderr, /\[codex\] Running Codex diagnostics/);
   assert.deepEqual(readLog(f), [["--version"], ["doctor", "--summary"]].map((argv) => ({ argv, cwd: f.cwd, input: "" })));
+});
+
+test("streams progress on stderr without polluting JSON stdout", (t) => {
+  const f = fixture(t);
+  const { status, stdout, stderr } = invoke(f, ["exec"], prompt);
+  assert.equal(status, 0, stderr);
+  assert.deepEqual(JSON.parse(stdout), {
+    status: "completed",
+    sessionId: "thread-123",
+    finalMessage: "Done.",
+    resumable: true,
+    repoRoot: null,
+    worktreePath: null
+  });
+  assert.equal(
+    stderr,
+    "[codex] Starting Codex exec (read-only)\n"
+      + "[codex] Codex session started: thread-123\n"
+      + "[codex] Codex produced a response\n"
+  );
+});
+
+test("preserves sessionId on exec timeout", (t) => {
+  const f = fixture(t, { mode: "timeout-after-session" });
+  const { status, stdout, stderr } = invoke(f, ["exec", "--timeout-ms", "1000"], prompt);
+  assert.equal(status, 1);
+  const parsed = JSON.parse(stdout);
+  assert.equal(parsed.status, "timed_out");
+  assert.equal(parsed.sessionId, "thread-timeout-1");
+  assert.equal(parsed.finalMessage, null);
+  assert.equal(parsed.resumable, true);
+  assert.match(parsed.error, /exec timed out after 1000 ms\..*thread-timeout-1/);
+  assert.match(stderr, /\[codex\] Codex session started: thread-timeout-1/);
+  assert.match(stderr, /resume --session thread-timeout-1/);
+});
+
+test("marks ephemeral timeout non-resumable while preserving sessionId", (t) => {
+  const f = fixture(t, { mode: "timeout-after-session" });
+  const { status, stdout, stderr } = invoke(f, ["exec", "--ephemeral", "--timeout-ms", "1000"], prompt);
+  assert.equal(status, 1);
+  const parsed = JSON.parse(stdout);
+  assert.equal(parsed.status, "timed_out");
+  assert.equal(parsed.sessionId, "thread-timeout-1");
+  assert.equal(parsed.resumable, false);
+  assert.doesNotMatch(parsed.error, /resume --session/);
+  assert.doesNotMatch(stderr, /resume --session/);
+});
+
+test("preserves requested sessionId on resume timeout before stream", (t) => {
+  const f = fixture(t, { mode: "timeout-before-session" });
+  const { status, stdout, stderr } = invoke(f, ["resume", "--session", sessionUuid, "--timeout-ms", "1000"], prompt);
+  assert.equal(status, 1);
+  const parsed = JSON.parse(stdout);
+  assert.equal(parsed.status, "timed_out");
+  assert.equal(parsed.sessionId, sessionUuid);
+  assert.equal(parsed.resumable, true);
+  assert.match(stderr, new RegExp(`resume --session ${sessionUuid}`));
+});
+
+test("reports incomplete exec output explicitly and preserves sessionId", (t) => {
+  const f = fixture(t, { mode: "incomplete" });
+  const { status, stdout, stderr } = invoke(f, ["exec"], prompt);
+  assert.equal(status, 1);
+  const parsed = JSON.parse(stdout);
+  assert.equal(parsed.status, "incomplete");
+  assert.equal(parsed.sessionId, "thread-123");
+  assert.equal(parsed.finalMessage, null);
+  assert.equal(parsed.resumable, true);
+  assert.match(parsed.error, /without a final agent message.*thread-123/);
+  assert.match(stderr, /without a final agent message/);
 });
 
 test("terminates Codex on SIGTERM", { skip: isWindows && "POSIX signal handlers only" }, async (t) => {
