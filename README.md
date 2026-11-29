@@ -57,7 +57,7 @@ Antigravity starts the bundled zero-dependency Node.js stdio MCP server via [`mc
 | `codex_review` | `cwd`, optional `target` (`uncommitted` default, `base`, `commit`), `base`/`commit`, `mode` (`standard` or `adversarial`), `prompt`, `priorFindings` | `status` (`empty`, `completed`, `incomplete`, `timed_out`), `scope`, `summary`, `findings[]`, optional `reReviewResults[]` |
 | `codex_exec` | `cwd`, `prompt`, optional `sandbox` (`read-only` default or `workspace-write`), `model`, `worktree`, `ephemeral` | `status`, `sessionId`, `resumable`, `repoRoot`, `worktreePath`, `finalMessage` (and `error` on timeout/incomplete) |
 | `codex_resume` | `cwd` (pass prior `worktreePath` if present), `prompt`, `sessionId` (or `last: true` opt-in), optional `sandbox` | `status`, `sessionId`, `resumable`, `repoRoot`, `worktreePath`, `finalMessage` (and `error` on timeout/incomplete) |
-| `codex_doctor` | Optional `cwd` | `status`, `version`, `report`, `output` |
+| `codex_doctor` | Optional `cwd` | `status`, `route`, `otherRoute`, `node`, `codex`, `auth`, `git`, `version`, `report`, `remediation[]` |
 
 Common options & notes:
 - `effort`: optional `low`, `medium`, or `high` on `codex_review`, `codex_exec`, and `codex_resume`.

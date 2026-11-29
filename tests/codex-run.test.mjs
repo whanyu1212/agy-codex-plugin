@@ -485,12 +485,37 @@ test("normalizes relative CODEX_HOME across lookup and spawned Codex", (t) => {
   assert.equal(readLog(f)[0].codexHome, absHome);
 });
 
-test("reports version and diagnostics", (t) => {
-  const f = fixture(t);
-  const stderr = assertSuccess(f, ["doctor"], "codex-cli 0.test\n\nSummary checks passed.\n");
+test("reports version, launch route, and environment diagnostics", (t) => {
+  const f = fixture(t, { withGit: true });
+  initGit(f);
+  const { status, stdout, stderr } = invoke(f, ["doctor"]);
+  assert.equal(status, 0, stderr);
+  assert.match(stdout, /Launch route checked: CLI \(MCP route: unchecked\)/);
+  assert.match(stdout, /Node\.js: v\d+\.\d+\.\d+/);
+  assert.match(stdout, /Codex CLI: codex-cli 0\.test \(/);
+  assert.match(stdout, /Auth: ok/);
+  assert.match(stdout, /Git: .*worktree: ready \(in Git repo\)/);
+  assert.match(stdout, /Summary checks passed\./);
   assert.match(stderr, /\[codex\] Checking Codex version/);
   assert.match(stderr, /\[codex\] Running Codex diagnostics/);
+  assert.match(stderr, /\[codex\] Checking Git readiness/);
   assert.deepEqual(readLog(f), [["--version"], ["doctor", "--summary"]].map((argv) => ({ argv, cwd: f.cwd, input: "" })));
+
+  const jsonRes = invoke(f, ["doctor", "--json"]);
+  assert.equal(jsonRes.status, 0, jsonRes.stderr);
+  const parsed = JSON.parse(jsonRes.stdout);
+  assert.equal(parsed.status, "completed");
+  assert.equal(parsed.route, "cli");
+  assert.equal(parsed.otherRoute, "mcp");
+  assert.equal(parsed.node.path, process.execPath);
+  assert.equal(parsed.node.version, process.version);
+  assert.ok(parsed.codex.path);
+  assert.equal(parsed.codex.version, "codex-cli 0.test");
+  assert.equal(parsed.auth.status, "ok");
+  assert.equal(parsed.git.status, "ok");
+  assert.equal(parsed.git.insideWorkTree, true);
+  assert.equal(parsed.git.worktreeSupported, true);
+  assert.deepEqual(parsed.remediation, []);
 });
 
 test("streams progress on stderr without polluting JSON stdout", (t) => {

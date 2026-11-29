@@ -27,7 +27,7 @@ const invocation = {
   argv,
   cwd: process.cwd(),
   input,
-  ...(process.env.FAKE_CODEX_LOG_HOME ? { codexHome: process.env.CODEX_HOME } : {})
+  ...(process.env.FAKE_CODEX_LOG_HOME ? { codexHome: process.env.CODEX_HOME, codexSqliteHome: process.env.CODEX_SQLITE_HOME } : {})
 };
 const holding = [
   "hold", "group-hold", "trap-term", "cancel-progress",
@@ -244,6 +244,16 @@ function start() {
         if (mode === "unhealthy") {
           console.error("Codex startup warning.");
           console.log("Doctor login check failed.");
+          process.exit(3);
+        }
+        if (mode === "zero-exit-unauth") {
+          console.log("Summary checks finished.");
+          console.error("Warning: token expired, please login.");
+          break;
+        }
+        if (mode === "non-auth-error") {
+          console.log("Auth: ok");
+          console.error("Sandbox helper failed.");
           process.exit(3);
         }
         console.log("Summary checks passed.");
@@ -888,12 +898,86 @@ for (const [label, mode, commands, report] of [
   test(`diagnoses ${label}`, async (t) => {
     const f = fixture(t, { mode });
     const cwd = mode === "legacy" ? f.cwd : f.root;
-    const { text, isError, invocations } = await invoke(f, "codex_doctor", mode === "legacy" ? { cwd } : undefined);
+    const { text, structuredContent, isError, invocations } = await invoke(f, "codex_doctor", mode === "legacy" ? { cwd } : undefined);
     assert.equal(isError, false);
-    assert.equal(text, `codex-cli 0.test\n\n${report}`);
+    assert.equal(structuredContent.status, "completed");
+    assert.equal(structuredContent.route, "mcp");
+    assert.equal(structuredContent.otherRoute, "cli");
+    assert.equal(structuredContent.node.path, process.execPath);
+    assert.equal(structuredContent.node.version, process.version);
+    assert.ok(structuredContent.codex.path);
+    assert.equal(structuredContent.codex.version, "codex-cli 0.test");
+    assert.equal(structuredContent.auth.status, "ok");
+    assert.equal(structuredContent.output, `codex-cli 0.test\n\n${report}`);
+    assert.match(text, /Launch route checked: MCP \(CLI route: unchecked\)/);
+    assert.match(text, new RegExp(report.replace(".", "\\.")));
     assert.deepEqual(invocations, [["--version"], ...commands].map((argv) => ({ argv, cwd, input: "" })));
   });
 }
+
+test("reports missing codex, auth failure, and git readiness with remediation on codex_doctor", async (t) => {
+  const fMissing = fixture(t, { withCodex: false });
+  const missingRes = await invoke(fMissing, "codex_doctor", { cwd: fMissing.cwd });
+  assert.equal(missingRes.isError, true);
+  assert.equal(missingRes.structuredContent.route, "mcp");
+  assert.equal(missingRes.structuredContent.codex.status, "missing");
+  assert.equal(missingRes.structuredContent.codex.path, null);
+  assert.equal(missingRes.structuredContent.auth.status, "unchecked");
+  assert.ok(missingRes.structuredContent.remediation.some((s) => /Install Codex CLI/i.test(s)));
+  assert.ok(missingRes.structuredContent.remediation.some((s) => /MCP runs with the host app/i.test(s)));
+
+  const fUnhealthy = fixture(t, { mode: "unhealthy" });
+  initGit(fUnhealthy);
+  const unhealthyRes = await invoke(fUnhealthy, "codex_doctor", { cwd: fUnhealthy.cwd });
+  assert.equal(unhealthyRes.isError, true);
+  assert.equal(unhealthyRes.structuredContent.auth.status, "unauthenticated");
+  assert.equal(unhealthyRes.structuredContent.git.status, "ok");
+  assert.equal(unhealthyRes.structuredContent.git.insideWorkTree, true);
+  assert.equal(unhealthyRes.structuredContent.git.worktreeSupported, true);
+  assert.ok(unhealthyRes.structuredContent.remediation.some((s) => /codex login/i.test(s)));
+
+  // Zero-exit doctor with auth warning on stderr must still fail as unauthenticated.
+  const fZeroUnauth = fixture(t, { mode: "zero-exit-unauth" });
+  const zeroUnauthRes = await invoke(fZeroUnauth, "codex_doctor");
+  assert.equal(zeroUnauthRes.isError, true);
+  assert.equal(zeroUnauthRes.structuredContent.auth.status, "unauthenticated");
+  assert.equal(zeroUnauthRes.structuredContent.git.insideWorkTree, null);
+
+  // Non-zero doctor with passing Auth line + unrelated failure must not misclassify as unauthenticated.
+  const fNonAuth = fixture(t, { mode: "non-auth-error" });
+  const nonAuthRes = await invoke(fNonAuth, "codex_doctor", { cwd: fNonAuth.cwd });
+  assert.equal(nonAuthRes.isError, true);
+  assert.equal(nonAuthRes.structuredContent.auth.status, "error");
+  assert.ok(!nonAuthRes.structuredContent.remediation.some((s) => /codex login/i.test(s)));
+
+  // Relative CODEX_HOME and CODEX_SQLITE_HOME are normalized for auth.json detection and spawned codex.
+  const fRelHome = fixture(t);
+  const relHome = "rel-doctor-home";
+  const relSqliteHome = "rel-sqlite-home";
+  const absHome = path.join(fRelHome.root, relHome);
+  const absSqliteHome = path.join(fRelHome.cwd, relSqliteHome);
+  fs.mkdirSync(absHome, { recursive: true });
+  fs.mkdirSync(absSqliteHome, { recursive: true });
+  fs.writeFileSync(path.join(absHome, "auth.json"), "{}");
+  fRelHome.codexHome = relHome;
+  fRelHome.extraEnv = { FAKE_CODEX_LOG_HOME: "1", CODEX_SQLITE_HOME: relSqliteHome };
+  const relRes = await invoke(fRelHome, "codex_doctor", { cwd: fRelHome.cwd });
+  assert.equal(relRes.isError, false);
+  assert.equal(relRes.structuredContent.auth.source, "auth.json");
+  assert.equal(relRes.invocations[0].codexHome, absHome);
+  assert.equal(relRes.invocations[0].codexSqliteHome, absSqliteHome);
+
+  // Broken git stub on PATH must report git.status === "error" with remediation.
+  if (!isWindows) {
+    const fBrokenGit = fixture(t);
+    fs.writeFileSync(path.join(fBrokenGit.bin, "git"), "#!/bin/sh\nexit 1\n", { mode: 0o755 });
+    const brokenGitRes = await invoke(fBrokenGit, "codex_doctor", { cwd: fBrokenGit.cwd });
+    assert.equal(brokenGitRes.isError, false);
+    assert.equal(brokenGitRes.structuredContent.git.status, "error");
+    assert.equal(brokenGitRes.structuredContent.git.worktreeSupported, false);
+    assert.ok(brokenGitRes.structuredContent.remediation.some((s) => /failed to run/i.test(s)));
+  }
+});
 
 test("rejects invalid tool arguments", async (t) => {
   const f = fixture(t);
@@ -2259,9 +2343,10 @@ test("reports start and phase progress for codex_review, codex_doctor, and item.
     .map((entry) => entry.params.message);
   assert.deepEqual(progressByToken("rev"), ["Starting Codex review (uncommitted)"]);
   assert.deepEqual(progressByToken("doc"), [
-    `Starting Codex doctor (${f.cwd})`,
+    `Starting Codex doctor (mcp, ${f.cwd})`,
     "Checking Codex version",
-    "Running Codex diagnostics"
+    "Running Codex diagnostics",
+    "Checking Git readiness"
   ]);
   assert.deepEqual(progressByToken("exec"), [
     "Starting Codex exec (read-only)",
@@ -2270,12 +2355,13 @@ test("reports start and phase progress for codex_review, codex_doctor, and item.
     "Codex produced a response"
   ]);
   const docReply = replies.find((entry) => entry.id === 2);
-  assert.deepEqual(docReply.result.structuredContent, {
-    status: "completed",
-    version: "codex-cli 0.test",
-    report: "Summary checks passed.",
-    output: "codex-cli 0.test\n\nSummary checks passed."
-  });
+  assert.equal(docReply.result.structuredContent.status, "completed");
+  assert.equal(docReply.result.structuredContent.route, "mcp");
+  assert.equal(docReply.result.structuredContent.version, "codex-cli 0.test");
+  assert.equal(docReply.result.structuredContent.report, "Summary checks passed.");
+  assert.equal(docReply.result.structuredContent.output, "codex-cli 0.test\n\nSummary checks passed.");
+  assert.equal(docReply.result.structuredContent.git.insideWorkTree, true);
+  assert.equal(docReply.result.structuredContent.git.worktreeSupported, true);
 });
 
 test("answers ping while Codex child is running", async (t) => {
