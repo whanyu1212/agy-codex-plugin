@@ -126,27 +126,50 @@ function resumeHint(sessionId, resumable) {
   return ` Session ${sessionId} can be resumed with codex_resume (CLI: resume --session ${sessionId}).`;
 }
 
-async function resolveRecoveredWorktreePath(candidate, {
+export async function resolveRecoveredWorktreePath(candidate, {
   allowCandidate = false,
   cwd,
   sourceRoot = null,
   fallback = null,
-  callerSignal
+  callerSignal,
+  deadline
 }) {
   if (!allowCandidate || !candidate) {
     return fallback;
   }
+  const recoveryDeadline = deadline ?? AbortSignal.timeout(1_000);
   const recoverySignal = callerSignal
-    ? AbortSignal.any([callerSignal, AbortSignal.timeout(1_000)])
-    : AbortSignal.timeout(1_000);
-  const verified = await verifyDirectory(candidate, recoverySignal);
-  if (!verified) {
-    return fallback;
+    ? AbortSignal.any([callerSignal, recoveryDeadline])
+    : recoveryDeadline;
+  try {
+    const verified = await verifyDirectory(candidate, recoverySignal);
+    if (!verified) {
+      return fallback;
+    }
+    if (cwd && sourceRoot) {
+      return await resolveWorktreeSubdir(verified, cwd, sourceRoot, recoverySignal);
+    }
+    return verified;
+  } catch (error) {
+    callerSignal?.throwIfAborted();
+    if (recoveryDeadline.aborted) {
+      return fallback;
+    }
+    throw error;
   }
-  if (cwd && sourceRoot) {
-    return resolveWorktreeSubdir(verified, cwd, sourceRoot, recoverySignal);
+}
+
+function assertMatchingResumedSession(targetSessionId, normalizedRequestedUuid, returnedSessionId) {
+  const normalizedReturnedUuid = normalizeUuid(returnedSessionId);
+  if (
+    normalizedRequestedUuid
+    && returnedSessionId
+    && normalizedReturnedUuid !== normalizedRequestedUuid
+  ) {
+    throw new Error(
+      `Codex did not resume requested session ${JSON.stringify(targetSessionId)}; it started ${JSON.stringify(returnedSessionId)} instead. Verify the original sessionId and repository, or start a fresh task with codex_exec (CLI: exec).`
+    );
   }
-  return verified;
 }
 
 export async function runOperation(run, args, { name, signal, onEvent, timeoutMs }) {
@@ -1635,6 +1658,7 @@ export async function runResume({ cwd, prompt, sessionId, last = false, sandbox 
       }
       const captured = events.snapshot();
       if (captured.sessionId) {
+        assertMatchingResumedSession(targetSessionId, normalizedRequestedUuid, captured.sessionId);
         const worktreePath = resolvedWorktreePath ?? await resolveRecoveredWorktreePath(captured.worktreePath, {
           allowCandidate: true,
           fallback: fallbackWorktree(),
@@ -1652,16 +1676,7 @@ export async function runResume({ cwd, prompt, sessionId, last = false, sandbox 
       }
       throw error;
     }
-    const normalizedReturnedUuid = normalizeUuid(result.sessionId);
-    if (
-      normalizedRequestedUuid
-      && result.sessionId
-      && normalizedReturnedUuid !== normalizedRequestedUuid
-    ) {
-      throw new Error(
-        `Codex did not resume requested session ${JSON.stringify(targetSessionId)}; it started ${JSON.stringify(result.sessionId)} instead. Verify the original sessionId and repository, or start a fresh task with codex_exec (CLI: exec).`
-      );
-    }
+    assertMatchingResumedSession(targetSessionId, normalizedRequestedUuid, result.sessionId);
     const effectiveSessionId = result.sessionId ?? targetSessionId;
     const resumable = Boolean(effectiveSessionId);
     const worktreePath = resolvedWorktreePath
@@ -1690,6 +1705,7 @@ export async function runResume({ cwd, prompt, sessionId, last = false, sandbox 
   } catch (error) {
     if (isTimeoutError(error)) {
       const captured = events?.snapshot() ?? { sessionId: null, finalMessage: null, worktreePath: null };
+      assertMatchingResumedSession(targetSessionId, normalizedRequestedUuid, captured.sessionId);
       const recoveredSessionId = captured.sessionId ?? targetSessionId;
       const resumable = Boolean(recoveredSessionId);
       const worktreePath = resolvedWorktreePath ?? await resolveRecoveredWorktreePath(captured.worktreePath, {

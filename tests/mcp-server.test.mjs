@@ -11,6 +11,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import zlib from "node:zlib";
 import { envWithPath, fakeCodexPath, writeFakeCodex } from "./fixtures/fake-codex.mjs";
+import { resolveRecoveredWorktreePath } from "../scripts/codex-ops.mjs";
 
 const SERVER = fileURLToPath(new URL("../scripts/mcp-server.mjs", import.meta.url));
 const isWindows = process.platform === "win32";
@@ -27,7 +28,10 @@ const invocation = {
   input,
   ...(process.env.FAKE_CODEX_LOG_HOME ? { codexHome: process.env.CODEX_HOME } : {})
 };
-const holding = ["hold", "group-hold", "trap-term", "cancel-progress", "timeout-after-session", "timeout-unterminated-session", "timeout-bogus-worktree"].includes(mode)
+const holding = [
+  "hold", "group-hold", "trap-term", "cancel-progress",
+  "timeout-after-session", "timeout-after-mismatch", "timeout-unterminated-session", "timeout-bogus-worktree"
+].includes(mode)
   && argv[0] === "exec" && !argv.includes("review");
 if (holding) {
   process.on("SIGTERM", () => {
@@ -59,6 +63,7 @@ function start() {
       if (holding) {
         if (mode === "cancel-progress") emit({ type: "thread.started", thread_id: "thread-123" });
         if (mode === "timeout-after-session") emit({ type: "thread.started", thread_id: "thread-timeout-1" });
+        if (mode === "timeout-after-mismatch") emit({ type: "thread.started", thread_id: "22222222-2222-4222-8222-222222222222" });
         if (mode === "timeout-unterminated-session") {
           process.stdout.write(JSON.stringify({ type: "thread.started", thread_id: "thread-unterminated" }));
         }
@@ -68,8 +73,12 @@ function start() {
         setInterval(() => {}, 60_000);
         break;
       }
-      if (mode === "fail-after-session") {
-        emit({ type: "thread.started", thread_id: "thread-crash-1" });
+      if (mode === "fail-after-session" || mode === "fail-after-mismatch") {
+        const resumeArg = argv.includes("resume") ? argv[argv.length - 2] : "";
+        const crashThreadId = mode === "fail-after-mismatch"
+          ? "22222222-2222-4222-8222-222222222222"
+          : (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(resumeArg) ? resumeArg : "thread-crash-1");
+        emit({ type: "thread.started", thread_id: crashThreadId });
         console.error("fatal: simulated crash");
         process.exit(2);
       }
@@ -1897,7 +1906,7 @@ test("preserves sessionId on codex_resume timeout, crash, and incomplete output"
   });
   assert.equal(rCrash.isError, true);
   assert.equal(rCrash.structuredContent.status, "error");
-  assert.equal(rCrash.structuredContent.sessionId, "thread-crash-1");
+  assert.equal(rCrash.structuredContent.sessionId, sessionUuid);
   assert.equal(rCrash.structuredContent.resumable, true);
 
   const fIncomplete = fixture(t, { mode: "events-no-session" });
@@ -1909,6 +1918,49 @@ test("preserves sessionId on codex_resume timeout, crash, and incomplete output"
   assert.equal(rIncomplete.structuredContent.sessionId, sessionUuid);
   assert.equal(rIncomplete.structuredContent.finalMessage, null);
   assert.equal(rIncomplete.structuredContent.resumable, true);
+});
+
+test("rejects mismatched resumed sessionId on timeout and crash", async (t) => {
+  const fTimeout = fixture(t, { mode: "timeout-after-mismatch" });
+  const rTimeout = await invoke(fTimeout, "codex_resume", {
+    cwd: fTimeout.cwd, prompt: "Continue.", sessionId: sessionUuid, timeoutMs: 1_000
+  });
+  assert.equal(rTimeout.isError, true);
+  assert.equal(rTimeout.structuredContent.status, "error");
+  assert.equal(rTimeout.structuredContent.sessionId, undefined);
+  assert.match(rTimeout.text, /Codex did not resume requested session/);
+
+  const fCrash = fixture(t, { mode: "fail-after-mismatch" });
+  const rCrash = await invoke(fCrash, "codex_resume", {
+    cwd: fCrash.cwd, prompt: "Continue.", sessionId: sessionUuid
+  });
+  assert.equal(rCrash.isError, true);
+  assert.equal(rCrash.structuredContent.status, "error");
+  assert.equal(rCrash.structuredContent.sessionId, undefined);
+  assert.match(rCrash.text, /Codex did not resume requested session/);
+});
+
+test("falls back on recovery worktree deadline while propagating caller cancellation", async (t) => {
+  const f = fixture(t);
+  const fallback = "/fallback/worktree";
+  const recovered = await resolveRecoveredWorktreePath(f.cwd, {
+    allowCandidate: true,
+    fallback,
+    deadline: AbortSignal.abort(new DOMException("Timed out", "TimeoutError"))
+  });
+  assert.equal(recovered, fallback);
+
+  const caller = new AbortController();
+  const reason = new Error("caller cancelled");
+  caller.abort(reason);
+  await assert.rejects(
+    resolveRecoveredWorktreePath(f.cwd, {
+      allowCandidate: true,
+      fallback,
+      callerSignal: caller.signal
+    }),
+    (error) => error === reason
+  );
 });
 
 test("treats whitespace-only final agent_message as incomplete", async (t) => {
