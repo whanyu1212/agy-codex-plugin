@@ -118,7 +118,10 @@ test("packages the opt-in hook", () => {
   assert.ok(handler && typeof handler === "object" && !Array.isArray(handler), "Stop review gate handler must be an object");
   assert.equal(handler.type, "command", "Stop review gate handler type must be command");
   assert.equal(handler.command, "node ./scripts/stop-review-gate.mjs", "Stop review gate must invoke ./scripts/stop-review-gate.mjs");
-  assert.ok(Number.isInteger(handler.timeout) && handler.timeout >= 250, "Stop review gate timeout must be an integer >= 250 seconds");
+  assert.ok(
+    Number.isInteger(handler.timeout) && handler.timeout >= 60 && handler.timeout <= 120,
+    "Stop review gate timeout must be a fast turn-end budget between 60 and 120 seconds",
+  );
   assertPackagedFile("./scripts/stop-review-gate.mjs");
 });
 

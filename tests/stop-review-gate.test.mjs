@@ -168,7 +168,7 @@ test("reviews through symlink traversal", (t) => {
   const binDir = makeFakeCodexBin([
     'const assert = require("node:assert/strict");',
     "assert.deepEqual(process.argv.slice(2), " + JSON.stringify([
-      "exec", "--json", "-s", "read-only", "--ephemeral", "-C", repoDir, "-"
+      "exec", "--json", "-s", "read-only", "-c", "model_reasoning_effort=low", "--ephemeral", "-C", repoDir, "-"
     ]) + ");",
     agentMessage(JSON.stringify({ block: true, summary: "Review reached the target" }))
   ].join("\n"));
@@ -204,7 +204,7 @@ for (const [change, makeChange] of [
   test("reviews " + change + " changes", () => {
     const cwd = makeGitRepo({ dirty: false });
     makeChange(cwd);
-    const argv = ["exec", "--json", "-s", "read-only", "--ephemeral", "-C", cwd, "-"];
+    const argv = ["exec", "--json", "-s", "read-only", "-c", "model_reasoning_effort=low", "--ephemeral", "-C", cwd, "-"];
     const binDir = makeFakeCodexBin([
       'const assert = require("node:assert/strict");',
       "assert.deepEqual(process.argv.slice(2), " + JSON.stringify(argv) + ");",
@@ -269,6 +269,199 @@ test("fails open on oversized output", () => {
   const { out, stderr } = runHook({ terminationReason: "NO_TOOL_CALL", cwd: repoDir }, binDir);
   assert.deepEqual(out, {});
   assert.match(stderr, /Codex review failed/);
+});
+
+test("skips repeated stops on an identical unchanged diff and re-runs when diff changes", () => {
+  const repoDir = makeGitRepo({ dirty: true });
+  const counterFile = path.join(makeTempDir("agy-codex-count-"), "count.txt");
+  fs.writeFileSync(counterFile, "0");
+  const binDir = makeFakeCodexBin([
+    'const fs = require("node:fs");',
+    `const n = Number(fs.readFileSync(${JSON.stringify(counterFile)}, "utf8")) + 1;`,
+    `fs.writeFileSync(${JSON.stringify(counterFile)}, String(n));`,
+    agentMessage(JSON.stringify({
+      block: true,
+      summary: "Overview",
+      findings: [{ file: "app.js", line: 1, issue: "exported constant changed unexpectedly" }]
+    }))
+  ].join("\n"));
+
+  const first = runHook({ continuationActive: false, terminationReason: "NO_TOOL_CALL", cwd: repoDir }, binDir);
+  assert.deepEqual(first.out, {
+    decision: "continue",
+    reason: REASON_PREFIX + "- app.js:1: exported constant changed unexpectedly"
+  });
+  assert.equal(fs.readFileSync(counterFile, "utf8"), "1");
+
+  // Second stop with the exact same dirty diff must skip Codex.
+  const second = runHook({ continuationActive: false, terminationReason: "NO_TOOL_CALL", cwd: repoDir }, binDir);
+  assert.deepEqual(second.out, {});
+  assert.match(second.stderr, /already reviewed/);
+  assert.equal(fs.readFileSync(counterFile, "utf8"), "1");
+
+  // Editing the file changes the diff fingerprint, so the gate runs again.
+  fs.writeFileSync(path.join(repoDir, "app.js"), "export const x = 3;\n", "utf8");
+  const third = runHook({ continuationActive: false, terminationReason: "NO_TOOL_CALL", cwd: repoDir }, binDir);
+  assert.equal(third.out.decision, "continue");
+  assert.equal(fs.readFileSync(counterFile, "utf8"), "2");
+});
+
+test("does not cache fingerprint when Codex review fails", () => {
+  const repoDir = makeGitRepo({ dirty: true });
+  const counterFile = path.join(makeTempDir("agy-codex-fail-count-"), "count.txt");
+  fs.writeFileSync(counterFile, "0");
+  const binDir = makeFakeCodexBin([
+    'const fs = require("node:fs");',
+    `const n = Number(fs.readFileSync(${JSON.stringify(counterFile)}, "utf8")) + 1;`,
+    `fs.writeFileSync(${JSON.stringify(counterFile)}, String(n));`,
+    "process.exit(2);"
+  ].join("\n"));
+
+  runHook({ terminationReason: "NO_TOOL_CALL", cwd: repoDir }, binDir);
+  runHook({ terminationReason: "NO_TOOL_CALL", cwd: repoDir }, binDir);
+  assert.equal(fs.readFileSync(counterFile, "utf8"), "2");
+});
+
+test("supports dry-run/explain mode without spawning Codex", () => {
+  const cleanRepo = makeGitRepo({ dirty: false });
+  const dirtyRepo = makeGitRepo({ dirty: true });
+  const binDir = makeFakeCodexBin(agentMessage(JSON.stringify({ block: false, summary: "", findings: [] })));
+
+  const runExplain = (args) => {
+    const res = spawnSync(process.execPath, [HOOK_SCRIPT, ...args], {
+      encoding: "utf8",
+      timeout: 10_000,
+      env: hookEnv(binDir)
+    });
+    assert.ifError(res.error);
+    assert.equal(res.status, 0, res.stderr);
+    return res.stdout;
+  };
+
+  const cleanJson = JSON.parse(runExplain(["--explain", "--cwd", cleanRepo, "--json"]));
+  assert.equal(cleanJson.eligible, false);
+  assert.equal(cleanJson.wouldDecision, "skip");
+  assert.equal(cleanJson.reason, "clean_tree");
+  assert.equal(cleanJson.timeoutMs, 45_000);
+  assert.equal(cleanJson.effort, "low");
+
+  const dirtyText = runExplain(["--dry-run", "--cwd", dirtyRepo]);
+  assert.match(dirtyText, /Decision: review \(dirty_tree\)/);
+  assert.match(dirtyText, /Changed files \(1\): app\.js/);
+  assert.match(dirtyText, /Budget: timeout=45000ms, effort=low/);
+
+  // After a real pass, explain reports already_reviewed with priorDecision: "pass".
+  const passRes = runHook({ terminationReason: "NO_TOOL_CALL", cwd: dirtyRepo }, binDir);
+  assert.deepEqual(passRes.out, {});
+  const afterJson = JSON.parse(runExplain(["--explain", "--cwd", dirtyRepo, "--json"]));
+  assert.equal(afterJson.eligible, false);
+  assert.equal(afterJson.wouldDecision, "skip");
+  assert.equal(afterJson.reason, "already_reviewed");
+  assert.equal(afterJson.alreadyReviewed, true);
+  assert.equal(afterJson.priorDecision, "pass");
+
+  const contJson = JSON.parse(runExplain(["--explain", "--cwd", dirtyRepo, "--continuation-active", "--json"]));
+  assert.equal(contJson.reason, "continuation_active");
+
+  // Unknown CLI flag exits 1 cleanly with usage text instead of an uncaught stack trace.
+  const badFlag = spawnSync(process.execPath, [HOOK_SCRIPT, "--unknown-flag"], {
+    encoding: "utf8",
+    timeout: 5_000,
+    env: hookEnv(binDir)
+  });
+  assert.equal(badFlag.status, 1);
+  assert.match(badFlag.stderr, /Usage: stop-review-gate\.mjs/);
+});
+
+test("formats multi-finding verdicts, respects budget env overrides, and invalidates fingerprint on HEAD or untracked changes", () => {
+  const repoDir = makeGitRepo({ dirty: false });
+  fs.writeFileSync(path.join(repoDir, "notes.txt"), "v1\n");
+  const binDir = makeFakeCodexBin([
+    'const assert = require("node:assert/strict");',
+    'assert.ok(process.argv.includes("model_reasoning_effort=medium"));',
+    agentMessage(JSON.stringify({
+      block: true,
+      summary: "Fallback summary",
+      findings: [
+        { file: "\u001b[31mapp.js\u001b[0m", line: 0, issue: "line zero omitted" },
+        { file: "notes.txt", line: 3, issue: "concrete issue" },
+        { bad: true }
+      ]
+    }))
+  ].join("\n"));
+
+  const runWithEnv = (extraEnv) => {
+    const res = spawnSync(process.execPath, [HOOK_SCRIPT], {
+      input: JSON.stringify({ terminationReason: "NO_TOOL_CALL", cwd: repoDir }),
+      encoding: "utf8",
+      timeout: 10_000,
+      env: { ...hookEnv(binDir), ...extraEnv }
+    });
+    assert.ifError(res.error);
+    assert.equal(res.status, 0, res.stderr);
+    return { out: JSON.parse(res.stdout.trim()), stderr: res.stderr };
+  };
+
+  const first = runWithEnv({ CODEX_STOP_GATE_EFFORT: "medium", CODEX_STOP_GATE_TIMEOUT_MS: "15000" });
+  assert.deepEqual(first.out, {
+    decision: "continue",
+    reason: REASON_PREFIX + "- app.js: line zero omitted\n- notes.txt:3: concrete issue"
+  });
+
+  // Changing the untracked file invalidates the fingerprint and triggers a fresh review.
+  fs.writeFileSync(path.join(repoDir, "notes.txt"), "v2\n");
+  const second = runWithEnv({ CODEX_STOP_GATE_EFFORT: "medium" });
+  assert.equal(second.out.decision, "continue");
+
+  // Changing HEAD (even with identical untracked file content) invalidates the fingerprint.
+  git(repoDir, "-c", "user.name=Test User", "-c", "user.email=test@example.com", "-c", "commit.gpgsign=false",
+    "commit", "-qm", "empty bump", "--allow-empty");
+  const third = runWithEnv({ CODEX_STOP_GATE_EFFORT: "medium" });
+  assert.equal(third.out.decision, "continue");
+});
+
+test("hashes untracked symlink targets and disables caching for dirty submodules", (t) => {
+  const repoDir = makeGitRepo({ dirty: false });
+  const linkPath = path.join(repoDir, "dangling-link");
+  const binDir = makeFakeCodexBin(agentMessage(JSON.stringify({ block: false, summary: "", findings: [] })));
+  const runExplainJson = (cwd) => {
+    const res = spawnSync(process.execPath, [HOOK_SCRIPT, "--explain", "--cwd", cwd, "--json"], {
+      encoding: "utf8",
+      timeout: 10_000,
+      env: hookEnv(binDir)
+    });
+    assert.ifError(res.error);
+    assert.equal(res.status, 0, res.stderr);
+    return JSON.parse(res.stdout);
+  };
+
+  try {
+    fs.symlinkSync("/nonexistent/target-a", linkPath);
+  } catch (error) {
+    if (isWindows && ["EPERM", "EACCES"].includes(error.code)) {
+      t.skip("Creating symlinks requires permission on Windows");
+      return;
+    }
+    throw error;
+  }
+  const fpA = runExplainJson(repoDir).fingerprint;
+  assert.ok(fpA);
+  fs.unlinkSync(linkPath);
+  fs.symlinkSync("/nonexistent/target-b", linkPath);
+  const fpB = runExplainJson(repoDir).fingerprint;
+  assert.ok(fpB);
+  assert.notEqual(fpA, fpB);
+
+  // Dirty submodule must disable fingerprint caching so subsequent submodule edits are not skipped.
+  const subRepo = makeGitRepo({ dirty: false });
+  const superRepo = makeGitRepo({ dirty: false });
+  git(superRepo, "-c", "protocol.file.allow=always", "submodule", "add", "-q", subRepo, "sub");
+  git(superRepo, "-c", "user.name=Test User", "-c", "user.email=test@example.com", "-c", "commit.gpgsign=false",
+    "commit", "-qm", "add submodule");
+  fs.writeFileSync(path.join(superRepo, "sub", "app.js"), "export const x = 99;\n");
+  const subExplain = runExplainJson(superRepo);
+  assert.equal(subExplain.eligible, true);
+  assert.equal(subExplain.fingerprint, null);
 });
 
 test("terminates Codex when interrupted", {
