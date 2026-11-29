@@ -9,10 +9,13 @@ description: >-
 
 # Codex Adversarial Review
 
-Run a skeptical, read-only challenge review with the bundled Codex runner and
-pass custom instructions on stdin. Resolve `<plugin-root>` two levels up from
-the directory containing this `SKILL.md`. Run commands from the repository
-under review.
+User-facing slash workflow for running a skeptical, read-only challenge review
+with the bundled Codex runner and Antigravity's native background `run_command`
+wakeup. For bounded, structured calls from an agent turn, prefer the
+`codex_review` MCP tool with `mode: "adversarial"`.
+
+Resolve `<plugin-root>` two levels up from the directory containing this
+`SKILL.md`. Run commands from the repository under review.
 
 ## Core Rules
 
@@ -50,7 +53,7 @@ under review.
    ```
 
    For targeted re-review after fixes, pass `--prior-findings <path>`. If the
-   runner script is unavailable, use `codex exec -s read-only review -` with an
-   explicit target scope and adversarial rubric on stdin.
+   bundled runner is missing, direct the user to run `/codex-setup` or
+   reinstall the plugin rather than hand-translating raw `codex` flags.
 
 3. **Present the findings** directly to the user without altering any files.

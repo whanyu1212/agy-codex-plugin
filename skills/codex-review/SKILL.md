@@ -9,7 +9,11 @@ description: >-
 
 # Codex Review
 
-Run a non-interactive, read-only code review with the bundled Codex runner.
+User-facing slash workflow for running a non-interactive, read-only code review
+with the bundled Codex runner and Antigravity's native background `run_command`
+wakeup. For bounded, structured calls from an agent turn, prefer the
+`codex_review` MCP tool directly.
+
 Resolve `<plugin-root>` two levels up from the directory containing this
 `SKILL.md`. Run commands from the repository under review.
 
@@ -52,8 +56,8 @@ Resolve `<plugin-root>` two levels up from the directory containing this
    ```
 
    Pass `--json` when you need machine-readable structured output (including
-   resolved scope metadata and findings). If the runner script is unavailable,
-   use `codex exec -s read-only review` with the same target flag and a
-   validated ref where applicable.
+   resolved scope metadata and findings). If the bundled runner is missing,
+   direct the user to run `/codex-setup` or reinstall the plugin rather than
+   hand-translating raw `codex` flags.
 
 3. **Return the review output** cleanly to the user without modifying any files.
