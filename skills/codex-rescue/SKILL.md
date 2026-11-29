@@ -9,10 +9,14 @@ description: >-
 
 # Codex Rescue
 
-Delegate a focused diagnosis or implementation task with the bundled Codex
-runner and Antigravity's native `run_command` background execution and reactive
-wakeup. Resolve `<plugin-root>` two levels up from the directory containing
-this `SKILL.md`. Run commands from the target repository.
+User-facing slash workflow for delegating longer diagnosis, implementation, or
+session-continuation tasks with the bundled Codex runner and Antigravity's
+native `run_command` background execution and reactive wakeup. For bounded,
+structured calls from an agent turn, prefer the `codex_exec` and `codex_resume`
+MCP tools directly.
+
+Resolve `<plugin-root>` two levels up from the directory containing this
+`SKILL.md`. Run commands from the target repository.
 
 ## Core Rules
 
@@ -63,17 +67,8 @@ this `SKILL.md`. Run commands from the target repository.
      prior session was `read-only`, get explicit user authorization to write
      before upgrading to `--sandbox workspace-write`.
 
-   If the runner script is unavailable, use `codex exec -s <sandbox> --json -`
-   for a fresh prompt. Keep `--worktree` when requested and translate any
-   `--model <model>` to `-m <model>`. For a follow-up, default to
-   `codex exec -s <sandbox> resume --json -- "$session_id" -` with the exact
-   session ID in `$session_id` (run from `<worktreePath>` via
-   `cd "<worktreePath>" && ...` when the prior run created a worktree); only use
-   `codex exec -s <sandbox> resume --json --last -` when the user explicitly opts
-   in to resuming the latest session.
-   Translate `--effort <level>` to `-c model_reasoning_effort=<level>` immediately
-   after `codex exec`. Pass the same prompt on stdin and read the session ID
-   and final message from the Codex event stream.
+   If the bundled runner is missing, direct the user to run `/codex-setup` or
+   reinstall the plugin rather than hand-translating raw `codex` flags.
 
 2. **Execute via `run_command`**:
    - For quick, bounded read-only questions, use `WaitMsBeforeAsync: 10000`.
@@ -83,12 +78,14 @@ this `SKILL.md`. Run commands from the target repository.
      Antigravity wakes you up with the completion output.
 
 3. **Report results**:
-   - The runner returns JSON with `sessionId`, `resumable`, `repoRoot`,
+   - The runner streams concise status lines to `stderr` and writes JSON to
+     `stdout` with `status`, `sessionId`, `resumable`, `repoRoot`,
      `worktreePath`, and `finalMessage`. Always report `sessionId`, `resumable`,
      and `worktreePath` (when non-null) so follow-ups target the exact task and
      worktree.
-   - If `resumable` is `false` (for example, an `--ephemeral` run or missing
-     session ID) or `resume` reports a missing/non-resumable session, explain
-     why it cannot be continued and offer to start a fresh `exec` run.
+   - If the run exits non-zero with `status: "timed_out"` or
+     `status: "incomplete"`, check the returned `sessionId` and `resumable`
+     fields and offer to continue with `resume --session "<sessionId>"` (or
+     start a fresh `exec` run if `resumable` is `false`).
    - Summarize what Codex did or found, include any modified files (`git status --short`),
      and surface any errors or remaining verification needed.

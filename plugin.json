@@ -7,7 +7,7 @@
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
     "Run a Codex review on my uncommitted changes",
-    "Run an adversarial Codex review against main",
+    "Use /codex-rescue to diagnose a failing test and continue the session with a fix",
     "Check my local Codex CLI setup and authentication"
   ],
   "author": {

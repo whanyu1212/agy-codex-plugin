@@ -80,6 +80,16 @@ test("packages the plugin manifest", () => {
   assert.notEqual(plugin.disabled, true, "plugin.json must not disable the plugin by default");
   assert.ok(/\.(?:svg|png|jpe?g|webp)$/i.test(plugin.logo), "plugin.json logo must be an image file");
   assertPackagedFile(plugin.logo);
+  assert.ok(
+    Array.isArray(plugin.suggestedPrompts) && plugin.suggestedPrompts.length >= 1 && plugin.suggestedPrompts.length <= 3,
+    "plugin.json suggestedPrompts must contain 1 to 3 prompts",
+  );
+  for (const prompt of plugin.suggestedPrompts) {
+    assertNonEmptyString(prompt, "plugin.json suggestedPrompt");
+  }
+  assert.ok(plugin.suggestedPrompts.some((p) => /\breview\b/i.test(p)), "suggestedPrompts must cover review");
+  assert.ok(plugin.suggestedPrompts.some((p) => /\bdiagnos|\bcontinu/i.test(p)), "suggestedPrompts must cover diagnosis/continuation");
+  assert.ok(plugin.suggestedPrompts.some((p) => /\bsetup\b|\bauth/i.test(p)), "suggestedPrompts must cover setup");
 });
 
 test("packages the MCP server", () => {
@@ -125,5 +135,6 @@ for (const skill of skills.filter((entry) => entry.isDirectory())) {
   test(`validates ${skill.name} frontmatter`, () => {
     const file = `skills/${skill.name}/SKILL.md`;
     assert.equal(readFrontmatter(file).get("name"), skill.name, `${file} name must match its directory`);
+    assert.doesNotMatch(readText(file), /~\/\.gemini\/config\/plugins\/codex-cli/, `${file} must use relative <plugin-root> resolution`);
   });
 }
