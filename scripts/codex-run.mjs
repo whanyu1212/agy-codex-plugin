@@ -39,7 +39,7 @@ const commands = {
     },
     readsPrompt: true
   },
-  doctor: { run: runDoctor, options: commonOptions }
+  doctor: { run: runDoctor, options: { ...commonOptions, json: { type: "boolean" } } }
 };
 
 const controller = new AbortController();

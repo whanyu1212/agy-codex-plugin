@@ -4,6 +4,7 @@ import path from "node:path";
 import process from "node:process";
 import zlib from "node:zlib";
 import { cleanOutput, collectExecEvents, runCodex, runGit, withAbort } from "./codex-command.mjs";
+import { executeDoctor } from "./codex-doctor.mjs";
 import {
   buildReviewPrompt, formatReviewText, normalizePriorFindings, parseReviewOutput,
   resolveReviewScope, reviewModes, reviewSeverities
@@ -35,7 +36,8 @@ const itemPhaseLabels = Object.freeze({
 
 const namedPhaseLabels = Object.freeze({
   version: "Checking Codex version",
-  diagnostics: "Running Codex diagnostics"
+  diagnostics: "Running Codex diagnostics",
+  git: "Checking Git readiness"
 });
 
 export function formatProgressMessage(event) {
@@ -1776,34 +1778,8 @@ export async function runResume({ cwd, prompt, sessionId, last = false, sandbox 
   }
 }
 
-export async function runDoctor({ cwd }, signal, onEvent) {
-  onEvent?.({ kind: "start", mode: "doctor", scope: cwd ?? "environment" });
-  onEvent?.({ kind: "phase", phase: "version" });
-  const version = await runCodex(["--version"], { cwd, signal });
-  onEvent?.({ kind: "phase", phase: "diagnostics" });
-  let report;
-  try {
-    report = await runCodex(["doctor", "--summary"], { cwd, signal });
-  } catch (error) {
-    const unsupportedSummary = /\b(?:unexpected|unknown|unrecognized|unsupported)\s+(?:argument|option|flag)s?[\s:'"`]*--summary\b/i;
-    if (!unsupportedSummary.test(error.message)) {
-      throw error;
-    }
-    report = await runCodex(["doctor"], { cwd, signal });
-  }
-  const versionText = commandOutput(version);
-  const reportText = commandOutput(report);
-  const output = [versionText, reportText].filter(Boolean).join("\n\n");
-  return {
-    status: "completed",
-    isError: false,
-    text: output,
-    cliOutput: output,
-    structuredContent: {
-      status: "completed",
-      version: versionText || null,
-      report: reportText || null,
-      output
-    }
-  };
+export async function runDoctor({ cwd, route = "cli", json = false } = {}, signal, onEvent) {
+  const codexHome = resolveCodexHome();
+  const codexEnv = resolveCodexEnv(codexHome, null);
+  return executeDoctor({ cwd, route, json, codexHome, codexEnv }, signal, onEvent);
 }

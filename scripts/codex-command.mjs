@@ -370,6 +370,26 @@ export function runCommand(command, args, {
   });
 }
 
+export async function findCodexExecutable(signal) {
+  try {
+    const [command, argv] = await withAbort(signal, () => resolveCodex([], signal));
+    // On Windows npm shims, command is node.exe and argv[0] is the codex .js entrypoint.
+    return argv.length > 0 ? argv[0] : command;
+  } catch {
+    signal.throwIfAborted();
+    return null;
+  }
+}
+
+export async function findGitExecutable(signal) {
+  try {
+    return await withAbort(signal, () => resolveGit(signal));
+  } catch {
+    signal.throwIfAborted();
+    return null;
+  }
+}
+
 export async function runCodex(args, options) {
   // A PATH entry can be on a network share, and fs.stat cannot be aborted.
   const [command, argv] = await withAbort(options.signal, () => resolveCodex(args, options.signal));

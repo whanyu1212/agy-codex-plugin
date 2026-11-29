@@ -123,13 +123,13 @@ const tools = [
   },
   {
     name: "codex_doctor",
-    description: "Show the installed Codex version and local diagnostic results.",
+    description: "Inspect the MCP launch environment: resolved node and codex paths/versions, auth state, Git/worktree readiness, and remediation steps.",
     inputSchema: {
       type: "object",
       properties: { cwd: cwdProperty, timeoutMs: { ...timeoutProperty, default: doctorTimeoutMs } },
       additionalProperties: false
     },
-    run: runDoctor
+    run: (args, signal, onEvent) => runDoctor({ ...args, route: "mcp" }, signal, onEvent)
   }
 ];
 
