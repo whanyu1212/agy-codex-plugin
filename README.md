@@ -67,9 +67,13 @@ Common options & notes:
 
 ## Optional Stop Review Gate
 
-[`hooks.json`](hooks.json) defines an opt-in `Stop` hook (`codex-stop-review-gate`) that runs a read-only ephemeral Codex check on uncommitted changes before Antigravity ends a turn. It is disabled by default (`"enabled": false`) and fails open on errors, timeouts, clean repos, or when `continuationActive` is `true` to avoid loops.
+[`hooks.json`](hooks.json) defines an opt-in `Stop` hook (`codex-stop-review-gate`) that runs a fast, read-only ephemeral Codex check (45s default budget, `low` reasoning effort; leave comprehensive audits to `/codex-review`) on uncommitted changes before Antigravity ends a turn. It is disabled by default (`"enabled": false`), tracks a diff fingerprint in the repository's `.git` directory so repeated stops on an identical unchanged diff do not re-run Codex, surfaces concrete `file:line` blockers when continuing, and fails open on errors, timeouts, clean repos, or when `continuationActive` is `true`.
 
-To enable it, set `"enabled": true` in `hooks.json` inside your installed plugin directory (for example, `~/.gemini/config/plugins/codex-cli/hooks.json`).
+To enable it, set `"enabled": true` in `hooks.json` inside your installed plugin directory (for example, `~/.gemini/config/plugins/codex-cli/hooks.json`). You can inspect gate eligibility and skip/review reasoning on demand without spawning Codex:
+
+```bash
+node /path/to/plugin/scripts/stop-review-gate.mjs --explain --cwd .
+```
 
 ## Development & Testing
 

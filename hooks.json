@@ -5,7 +5,7 @@
       {
         "type": "command",
         "command": "node ./scripts/stop-review-gate.mjs",
-        "timeout": 300
+        "timeout": 90
       }
     ]
   }
