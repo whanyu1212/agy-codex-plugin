@@ -6,7 +6,7 @@ import { createInterface } from "node:readline";
 import { terminateActiveCommands } from "./codex-command.mjs";
 import {
   createProgressReporter, defaultSandbox, defaultTimeoutMs, doctorTimeoutMs, efforts, maxTimeoutMs, minTimeoutMs,
-  runDoctor, runExec, runOperation, runResume, runReview, sandboxes
+  reviewModes, reviewSeverities, runDoctor, runExec, runOperation, runResume, runReview, sandboxes
 } from "./codex-ops.mjs";
 
 const cwdProperty = { type: "string", minLength: 1, description: "Working directory for Codex." };
@@ -26,7 +26,7 @@ const activeCalls = new Map();
 const tools = [
   {
     name: "codex_review",
-    description: "Run a read-only code review of uncommitted changes, a branch diff, or a commit.",
+    description: "Run a read-only code review of uncommitted changes, a branch diff, or a commit with shared empty-diff preflight, enforced scope, structured findings, and optional targeted re-review.",
     inputSchema: {
       type: "object",
       properties: {
@@ -34,7 +34,26 @@ const tools = [
         target: { type: "string", enum: ["uncommitted", "base", "commit"], default: "uncommitted" },
         base: { type: "string", minLength: 1, description: "Required when target is base." },
         commit: { type: "string", minLength: 1, description: "Required when target is commit." },
+        mode: { type: "string", enum: reviewModes, default: "standard", description: "Review rubric: standard or adversarial." },
         prompt: promptProperty,
+        priorFindings: {
+          type: "array",
+          minItems: 1,
+          description: "Prior findings to verify during a targeted re-review.",
+          items: {
+            type: "object",
+            properties: {
+              severity: { type: "string", enum: reviewSeverities },
+              file: { type: "string", minLength: 1 },
+              line: { type: ["integer", "null"], minimum: 1 },
+              title: { type: ["string", "null"], minLength: 1 },
+              scenario: { type: "string", minLength: 1 },
+              suggestion: { type: ["string", "null"], minLength: 1 }
+            },
+            required: ["file", "scenario"],
+            additionalProperties: false
+          }
+        },
         effort: effortProperty,
         timeoutMs: timeoutProperty
       },
@@ -118,38 +137,76 @@ function isObject(value) {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 
-function validateArguments(args, schema) {
-  if (!isObject(args)) {
-    throw new Error("Tool arguments must be an object.");
+function validateValue(name, value, property) {
+  const types = Array.isArray(property.type) ? property.type : [property.type];
+  if (value === null) {
+    if (types.includes("null")) {
+      return;
+    }
+    const primary = types[0];
+    const typeName = primary === "integer" ? "an integer" : `a ${primary}`;
+    throw new Error(`${name} must be ${typeName}.`);
   }
+  const primaryType = types.find((t) => t !== "null");
+  if (primaryType === "array") {
+    if (!Array.isArray(value)) {
+      throw new Error(`${name} must be an array.`);
+    }
+    if (property.minItems !== undefined && value.length < property.minItems) {
+      throw new Error(`${name} must contain at least ${property.minItems} item(s).`);
+    }
+    if (property.items) {
+      for (let i = 0; i < value.length; i++) {
+        validateValue(`${name}[${i}]`, value[i], property.items);
+      }
+    }
+    return;
+  }
+  if (primaryType === "object") {
+    if (!isObject(value)) {
+      throw new Error(`${name} must be an object.`);
+    }
+    validateObject(value, property, `${name}.`);
+    return;
+  }
+  const validType = primaryType === "integer" ? Number.isInteger(value) : typeof value === primaryType;
+  if (!validType) {
+    const typeName = primaryType === "integer" ? "an integer" : `a ${primaryType}`;
+    throw new Error(`${name} must be ${typeName}.`);
+  }
+  if (property.minLength && value.length < property.minLength) {
+    throw new Error(`${name} must not be empty.`);
+  }
+  if (property.enum && !property.enum.includes(value)) {
+    throw new Error(`${name} must be one of: ${property.enum.join(", ")}.`);
+  }
+  if (property.minimum !== undefined && value < property.minimum) {
+    throw new Error(`${name} must be at least ${property.minimum}.`);
+  }
+  if (property.maximum !== undefined && value > property.maximum) {
+    throw new Error(`${name} must be at most ${property.maximum}.`);
+  }
+}
+
+function validateObject(args, schema, prefix = "") {
   for (const name of schema.required ?? []) {
     if (!Object.hasOwn(args, name)) {
-      throw new Error(`${name} is required.`);
+      throw new Error(`${prefix}${name} is required.`);
     }
   }
   for (const [name, value] of Object.entries(args)) {
     if (!Object.hasOwn(schema.properties, name)) {
-      throw new Error(`Unknown argument: ${name}.`);
+      throw new Error(`Unknown argument: ${prefix}${name}.`);
     }
-    const property = schema.properties[name];
-    const validType = property.type === "integer" ? Number.isInteger(value) : typeof value === property.type;
-    if (!validType) {
-      const typeName = property.type === "integer" ? "an integer" : `a ${property.type}`;
-      throw new Error(`${name} must be ${typeName}.`);
-    }
-    if (property.minLength && value.length < property.minLength) {
-      throw new Error(`${name} must not be empty.`);
-    }
-    if (property.enum && !property.enum.includes(value)) {
-      throw new Error(`${name} must be one of: ${property.enum.join(", ")}.`);
-    }
-    if (property.minimum !== undefined && value < property.minimum) {
-      throw new Error(`${name} must be at least ${property.minimum}.`);
-    }
-    if (property.maximum !== undefined && value > property.maximum) {
-      throw new Error(`${name} must be at most ${property.maximum}.`);
-    }
+    validateValue(`${prefix}${name}`, value, schema.properties[name]);
   }
+}
+
+function validateArguments(args, schema) {
+  if (!isObject(args)) {
+    throw new Error("Tool arguments must be an object.");
+  }
+  validateObject(args, schema);
 }
 
 function toolResult(text, { isError = false, structuredContent } = {}) {

@@ -50,7 +50,24 @@ if (mode === "timeout-after-session") {
   } else if (argv[0] === "doctor") {
     console.log("Summary checks passed.");
   } else if (argv.includes("review")) {
-    console.log("Review complete.");
+    if (mode === "review-clean") {
+      console.log(JSON.stringify({ summary: "No issues found.", findings: [] }));
+    } else if (mode === "review-findings") {
+      console.log(JSON.stringify({
+        summary: "Found 1 bug.",
+        findings: [{
+          severity: "P1",
+          file: "app.js",
+          line: 2,
+          title: "Missing null check",
+          scenario: "Throws TypeError when input is null.",
+          suggestion: "Guard against null input."
+        }],
+        reReview: [{ file: "app.js", line: 2, status: "fixed", note: "Guard added." }]
+      }));
+    } else {
+      console.log("Review complete.");
+    }
   } else {
     if (mode === "create-worktree") {
       const worktreeDir = path.join(path.dirname(log), "managed-worktree");
@@ -122,6 +139,17 @@ function initGit({ cwd }) {
   return git("rev-parse", "HEAD");
 }
 
+function commitFile({ cwd }, relPath, content, message = `Add ${relPath}`) {
+  const fullPath = path.join(cwd, relPath);
+  fs.mkdirSync(path.dirname(fullPath), { recursive: true });
+  fs.writeFileSync(fullPath, content);
+  const git = (...args) => execFileSync("git", args, { cwd, encoding: "utf8", timeout: 3_000 }).trim();
+  git("add", "--", relPath);
+  git("-c", "user.name=Runner test", "-c", "user.email=runner@example.invalid", "-c", "commit.gpgsign=false",
+    "commit", "-qm", message);
+  return git("rev-parse", "HEAD");
+}
+
 function readLog({ log }) {
   return fs.readFileSync(log, "utf8").trim().split("\n").filter(Boolean).map((line) => JSON.parse(line));
 }
@@ -158,35 +186,126 @@ function assertRejected(f, flags, message, input) {
   assert.deepEqual(readLog(f), []);
 }
 
-for (const [label, flags] of [
-  ["uncommitted changes", ["--uncommitted"]],
-  ["base branch", ["--base", "main"]],
-  ["specific commit", ["--commit", "HEAD"]]
+for (const [label, flags, setup] of [
+  ["uncommitted changes", ["--uncommitted"], (f) => {
+    initGit(f);
+    fs.writeFileSync(path.join(f.cwd, "app.js"), "export const x = 1;\n");
+  }],
+  ["base branch", ["--base", "main"], (f) => {
+    initGit(f);
+    execFileSync("git", ["checkout", "-qb", "feature"], { cwd: f.cwd, stdio: "ignore" });
+    commitFile(f, "app.js", "export const x = 2;\n");
+  }],
+  ["specific commit", ["--commit", "HEAD"], (f) => {
+    initGit(f);
+    commitFile(f, "app.js", "export const x = 3;\n");
+  }]
 ]) {
   test(`reviews ${label}`, (t) => {
-    const f = fixture(t, { withGit: flags[0] !== "--uncommitted" });
-    const sha = flags[0] === "--uncommitted" ? undefined : initGit(f);
+    const f = fixture(t, { withGit: true });
+    setup(f);
     assertSuccess(f, ["review", ...flags], "Review complete.\n");
-    const target = flags[0] === "--commit" ? ["--commit", sha] : flags;
-    assert.deepEqual(readLog(f), [{ argv: ["exec", "-s", "read-only", "review", ...target], cwd: f.cwd, input: "" }]);
+    const logged = readLog(f);
+    assert.equal(logged.length, 1);
+    assert.deepEqual(logged[0].argv, ["exec", "-s", "read-only", "review", "-"]);
+    assert.equal(logged[0].cwd, f.cwd);
+    assert.match(logged[0].input, /## Resolved Review Scope \(Authoritative\)/);
+    assert.match(logged[0].input, /Changed files \(1\): app\.js/);
   });
 }
 
-test("frames stdin review prompt", (t) => {
+test("frames stdin review prompt with enforced scope", (t) => {
   const f = fixture(t, { withGit: true });
-  const sha = initGit(f);
+  const baseSha = initGit(f);
+  execFileSync("git", ["checkout", "-qb", "feature"], { cwd: f.cwd, stdio: "ignore" });
+  const headSha = commitFile(f, "app.js", "export const x = 2;\n");
   assertSuccess(f, ["review", "--base", "main", "--prompt-stdin", "--effort", "high"], "Review complete.\n", prompt);
-  assert.deepEqual(readLog(f), [{
-    argv: ["exec", "-s", "read-only", "-c", "model_reasoning_effort=high", "review", "-"],
-    cwd: f.cwd, input: `Target: base ${sha}\n\n${prompt}`
-  }]);
+  const logged = readLog(f);
+  assert.equal(logged.length, 1);
+  assert.deepEqual(logged[0].argv, ["exec", "-s", "read-only", "-c", "model_reasoning_effort=high", "review", "-"]);
+  assert.equal(logged[0].cwd, f.cwd);
+  assert.match(logged[0].input, new RegExp(`Target: base main \\(${baseSha.slice(0, 7)}\\.\\.\\.${headSha.slice(0, 7)}\\)`));
+  assert.match(logged[0].input, /## Additional Focus\nCheck `.*`/);
+  assert.match(logged[0].input, /\+export const x = 2;/);
+});
+
+for (const [label, flags] of [
+  ["clean uncommitted tree", ["--uncommitted"]],
+  ["clean base diff", ["--base", "main"]],
+  ["empty commit", ["--commit", "HEAD"]]
+]) {
+  test(`returns fast without spawning Codex on ${label}`, (t) => {
+    const f = fixture(t, { withGit: true });
+    initGit(f);
+    const { status, stdout, stderr } = invoke(f, ["review", ...flags, "--json"]);
+    assert.equal(status, 0, stderr);
+    assert.equal(stderr, "");
+    const parsed = JSON.parse(stdout);
+    assert.equal(parsed.status, "empty");
+    assert.equal(parsed.findingCount, 0);
+    assert.deepEqual(parsed.findings, []);
+    assert.equal(parsed.scope.fileCount, 0);
+    assert.match(parsed.summary, /^Nothing to review:/);
+    assert.deepEqual(readLog(f), []);
+  });
+}
+
+test("rejects invalid --prior-findings files and non-git review cwd", (t) => {
+  const f = fixture(t, { withGit: true });
+  assertRejected(f, ["review", "--uncommitted"], /not inside a Git repository/);
+
+  initGit(f);
+  fs.writeFileSync(path.join(f.cwd, "app.js"), "export const x = 1;\n");
+  const missingPath = path.join(f.root, "missing.json");
+  assertRejected(f, ["review", "--uncommitted", "--prior-findings", missingPath], /Cannot read --prior-findings/);
+
+  const badJsonPath = path.join(f.root, "bad.json");
+  fs.writeFileSync(badJsonPath, "{not-json");
+  assertRejected(f, ["review", "--uncommitted", "--prior-findings", badJsonPath], /Invalid JSON in --prior-findings/);
+
+  const emptyObjPath = path.join(f.root, "empty-obj.json");
+  fs.writeFileSync(emptyObjPath, "{}");
+  assertRejected(f, ["review", "--uncommitted", "--prior-findings", emptyObjPath], /must contain a JSON array of findings/);
+
+  const emptyArrPath = path.join(f.root, "empty-arr.json");
+  fs.writeFileSync(emptyArrPath, "[]");
+  assertRejected(f, ["review", "--uncommitted", "--prior-findings", emptyArrPath], /priorFindings must be a non-empty array/);
+});
+
+test("distinguishes zero findings from empty diff and supports adversarial + prior findings", (t) => {
+  const fClean = fixture(t, { withGit: true, mode: "review-clean" });
+  initGit(fClean);
+  fs.writeFileSync(path.join(fClean.cwd, "app.js"), "export const ok = true;\n");
+  const cleanRes = invoke(fClean, ["review", "--uncommitted", "--mode", "adversarial", "--json"]);
+  assert.equal(cleanRes.status, 0, cleanRes.stderr);
+  const cleanParsed = JSON.parse(cleanRes.stdout);
+  assert.equal(cleanParsed.status, "completed");
+  assert.equal(cleanParsed.mode, "adversarial");
+  assert.equal(cleanParsed.findingCount, 0);
+  assert.equal(cleanParsed.summary, "No issues found.");
+  assert.match(readLog(fClean)[0].input, /skeptical, adversarial/i);
+  assert.match(readLog(fClean)[0].input, /Untracked file: app\.js/);
+
+  const fFindings = fixture(t, { withGit: true, mode: "review-findings" });
+  initGit(fFindings);
+  fs.writeFileSync(path.join(fFindings.cwd, "app.js"), "export function f(x) { return x.y; }\n");
+  const priorPath = path.join(fFindings.root, "prior.json");
+  fs.writeFileSync(priorPath, JSON.stringify({
+    findings: [{ severity: "P1", file: "app.js", line: 2, title: "Missing null check", scenario: "Throws on null." }]
+  }));
+  const res = invoke(fFindings, ["review", "--uncommitted", "--prior-findings", priorPath]);
+  assert.equal(res.status, 0, res.stderr);
+  assert.match(res.stdout, /\[P1\] app\.js:2 — Missing null check/);
+  assert.match(res.stdout, /Re-review:\n- \[fixed\] app\.js:2: Guard added\./);
+  assert.match(readLog(fFindings)[0].input, /## Prior Findings to Re-Review/);
 });
 
 for (const [label, flags, message] of [
   ["missing branch", ["--base", "missing-branch"], /Cannot resolve Git ref/],
   ["dash-prefixed ref", ["--commit=--help"], /Cannot resolve Git ref "--help"/],
   ["conflicting targets", ["--uncommitted", "--base", "main"], /mutually exclusive/],
-  ["two ref targets", ["--base", "main", "--commit", "HEAD"], /mutually exclusive/]
+  ["two ref targets", ["--base", "main", "--commit", "HEAD"], /mutually exclusive/],
+  ["invalid mode", ["--mode", "turbo"], /--mode must be one of/]
 ]) {
   test(`rejects ${label}`, (t) => {
     const requiresGit = message.source.startsWith("Cannot resolve");

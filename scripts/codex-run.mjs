@@ -1,12 +1,13 @@
 #!/usr/bin/env node
 
+import { promises as fs } from "node:fs";
 import process from "node:process";
 import { text } from "node:stream/consumers";
 import { parseArgs } from "node:util";
 import { terminateActiveCommands } from "./codex-command.mjs";
 import {
   createProgressReporter, defaultTimeoutMs, doctorTimeoutMs, efforts, maxTimeoutMs, minTimeoutMs,
-  runDoctor, runExec, runOperation, runResume, runReview, sandboxes
+  reviewModes, runDoctor, runExec, runOperation, runResume, runReview, sandboxes
 } from "./codex-ops.mjs";
 
 const commonOptions = { cwd: { type: "string" }, "timeout-ms": { type: "string" } };
@@ -18,7 +19,8 @@ const commands = {
     options: {
       ...commonOptions, ...effortOption,
       uncommitted: { type: "boolean" }, base: { type: "string" }, commit: { type: "string" },
-      "prompt-stdin": { type: "boolean" }
+      mode: { type: "string" }, "prior-findings": { type: "string" },
+      json: { type: "boolean" }, "prompt-stdin": { type: "boolean" }
     }
   },
   exec: {
@@ -78,14 +80,17 @@ async function main([name, ...args]) {
   }
   const {
     cwd = process.cwd(), "timeout-ms": timeout, "prompt-stdin": promptStdin,
-    uncommitted, base, commit, session: sessionId, ...operationArgs
+    "prior-findings": priorFindingsPath, uncommitted, base, commit, session: sessionId, ...operationArgs
   } = values;
-  const { effort, sandbox } = operationArgs;
+  const { effort, sandbox, mode } = operationArgs;
   if (effort !== undefined && !efforts.includes(effort)) {
     throw new Error(`--effort must be one of: ${efforts.join(", ")}.`);
   }
   if (sandbox !== undefined && !sandboxes.includes(sandbox)) {
     throw new Error(`--sandbox must be one of: ${sandboxes.join(", ")}.`);
+  }
+  if (mode !== undefined && !reviewModes.includes(mode)) {
+    throw new Error(`--mode must be one of: ${reviewModes.join(", ")}.`);
   }
   if ([uncommitted, base, commit].filter(Boolean).length > 1) {
     throw new Error("--uncommitted, --base, and --commit are mutually exclusive.");
@@ -100,6 +105,26 @@ async function main([name, ...args]) {
   }
   if (sessionId !== undefined) {
     toolArgs.sessionId = sessionId;
+  }
+  if (priorFindingsPath !== undefined) {
+    let raw;
+    try {
+      raw = await fs.readFile(priorFindingsPath, "utf8");
+    } catch (error) {
+      throw new Error(`Cannot read --prior-findings file ${JSON.stringify(priorFindingsPath)}: ${error.message}`, { cause: error });
+    }
+    let parsed;
+    try {
+      parsed = JSON.parse(raw);
+    } catch (error) {
+      throw new Error(`Invalid JSON in --prior-findings file ${JSON.stringify(priorFindingsPath)}: ${error.message}`, { cause: error });
+    }
+    if (!Array.isArray(parsed) && !Array.isArray(parsed?.findings)) {
+      throw new Error(
+        `--prior-findings file ${JSON.stringify(priorFindingsPath)} must contain a JSON array of findings or an object with a "findings" array.`
+      );
+    }
+    toolArgs.priorFindings = Array.isArray(parsed) ? parsed : parsed.findings;
   }
   if (readsPrompt || promptStdin) {
     const prompt = await text(process.stdin);
